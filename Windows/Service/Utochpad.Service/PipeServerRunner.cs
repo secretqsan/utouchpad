@@ -2,11 +2,6 @@ using System.IO.Pipes;
 
 namespace Utochpad.Service;
 
-/// <summary>
-/// Accept loop shared by the credential-provider and control-panel pipes.
-/// Each connection is handled on its own task while the server immediately
-/// waits for the next client.
-/// </summary>
 internal static class PipeServerRunner
 {
     public static async Task RunAsync(

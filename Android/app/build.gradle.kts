@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
 }
 
 val keystorePropertiesFile = rootProject.file("keystore.properties")
@@ -11,6 +12,9 @@ if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
 val hasReleaseKeystore = keystorePropertiesFile.exists()
+
+val appVersionName = providers.fileContents(rootProject.layout.projectDirectory.file("../.env"))
+    .asText.get().lineSequence().first { it.startsWith("VERSION=") }.substringAfter('=').trim()
 
 android {
     namespace = "com.secretqsan.utochpad"
@@ -22,8 +26,8 @@ android {
         applicationId = "com.secretqsan.utochpad"
         minSdk = 27
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = appVersionName
     }
 
     signingConfigs {
@@ -68,17 +72,17 @@ android {
 dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.process)
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.fragment)
     implementation(libs.okhttp)
     implementation(libs.zxing.android.embedded)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.miuix)
     implementation(libs.miuix.icons)
 }

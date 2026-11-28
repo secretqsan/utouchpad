@@ -50,7 +50,6 @@ public sealed partial class MainWindow : Window
 
     private void ApplySystemBackdrop()
     {
-        // 云母（Mica）需要 Windows 11；旧系统依次降级为亚克力、纯色背景
         if (MicaController.IsSupported())
             SystemBackdrop = new MicaBackdrop();
         else if (DesktopAcrylicController.IsSupported())
@@ -61,7 +60,7 @@ public sealed partial class MainWindow : Window
 
     private void ApplyInitialSize()
     {
-        var scale = RootNavigation.XamlRoot?.RasterizationScale ?? 1.0;
+        var scale = RootNavigation.XamlRoot.RasterizationScale;
         var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
         var width = Math.Min((int)Math.Round(1040 * scale), area.Width);
         var height = Math.Min((int)Math.Round(700 * scale), area.Height);
@@ -80,8 +79,11 @@ public sealed partial class MainWindow : Window
             ApplyInitialSize();
         }
 
+        var settingsItem = (NavigationViewItem)RootNavigation.SettingsItem;
+        settingsItem.Content = "设置";
+        settingsItem.Tag = "settings";
+
         RootNavigation.SelectedItem = RootNavigation.MenuItems[0];
-        NavigateTo("pairing");
         await App.Service.RefreshAsync();
         _pollTimer.Start();
     }
@@ -114,7 +116,7 @@ public sealed partial class MainWindow : Window
             "pairing" => typeof(Pages.PairingPage),
             "password" => typeof(Pages.PasswordPage),
             "maintenance" => typeof(Pages.MaintenancePage),
-            "about" => typeof(Pages.AboutPage),
+            "settings" => typeof(Pages.SettingsPage),
             _ => typeof(Pages.PairingPage),
         };
 

@@ -16,8 +16,8 @@
   <a href="#为什么是-utochpad">为什么是 Utochpad</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#使用">使用</a> ·
-  <a href="docs/architecture.md">工作原理</a> ·
-  <a href="docs/building.md">从源码构建</a> ·
+  <a href="docs/README.md#工作原理">工作原理</a> ·
+  <a href="docs/README.md#构建">从源码构建</a> ·
   <a href="#故障排查">故障排查</a>
 </p>
 
@@ -40,7 +40,7 @@ Utochpad 由两部分组成：一个 Windows 服务和驱动组件，以及一�
 | 🔐 **密码只留在手机** | Windows 密码用指纹密钥加密保存，电脑端不落盘；没有你的指纹，密码无法被取出。 |
 | 🖐 **不是模拟手势，是真实触控板** | 手机发送标准 PTP 报文，Windows 把它当作精密触控板。手势能力与实体触控板一致，而不是在 App 里猜手势。 |
 | 🎛 **真的能用 Surface Dial** | 基于 Windows Radial Controller 协议，不是自定义快捷键。 |
-| 🔒 **端到端加密** | ECDH 配对、AES-256-GCM 会话加密、严格计数器，局域网内也不裸奔。 |
+| 🔒 **端到端加密** | TLS 1.3（旧系统自动降到 TLS 1.2）加密，手机固定电脑证书指纹，局域网内也不裸奔。 |
 | 🧩 **无需 root，无需刷机** | 手机端就是普通 APK；电脑端通过 VIIPER + usbip-win2 提供虚拟 USB 设备。 |
 | 🇨🇳 **中文安装向导** | 自动安装服务、凭据提供程序、防火墙规则，并检查 USBip 驱动。 |
 
@@ -62,14 +62,16 @@ Utochpad 由两部分组成：一个 Windows 服务和驱动组件，以及一�
 .\Windows\installer\build-installer.ps1
 ```
 
+安装了 [just](https://github.com/casey/just) 时，也可以用 `just build_windows` 完成同一次构建。
+
 生成的 `.build\installer\Utochpad-Setup-<version>.exe` 是带中文向导的安装包，运行它会注册服务、凭据提供程序和控制面板；无人值守安装用 `/VERYSILENT /SUPPRESSMSGBOXES`，卸载在“设置 → 应用”里。
 
-详细的构建要求、参数以及 VIIPER、控制面板和 Android APK 的构建方式见 [docs/building.md](docs/building.md)。
+详细的构建要求、参数以及 VIIPER、控制面板和 Android APK 的构建方式见 [docs/README.md](docs/README.md#构建)。
 
 ### 配对
 
 1. 打开开始菜单里的 **Utochpad** 控制面板，确认服务状态正常。
-2. 点击 **开始配对**，用手机 App 扫描二维码（扫不了也可以粘贴配对码）。
+2. 未配对时“配对手机”页会自动显示二维码，用手机 App 扫描（扫不了也可以在手机上粘贴配对码）；已配对时点 **重新配对** 生成新二维码。
 3. 配对成功后，在面板中输入当前 Windows 账户的**密码**并发送；手机验证指纹后保存。
 
 ### 解锁与输入
@@ -101,23 +103,24 @@ Utochpad 由两部分组成：一个 Windows 服务和驱动组件，以及一�
 
 控制面板是基于 C# / WinUI 3 的 Windows 桌面入口，也是服务的本地管理客户端。它不参与解锁，负责：
 
-- **配对手机**：显示配对与连接状态，生成二维码和手动配对码，可复制、取消或重新配对。
+- **配对手机**：显示配对与连接状态；未配对时直接显示二维码和手动配对码（可复制、过期自动换新），已配对时可重新配对。
 - **Windows 密码**：通过命名管道把密码发送到手机，等待手机指纹确认。
-- **维护**：查看服务与输入组件状态、端口、地址、数据目录与日志目录，重启输入组件或解除配对。
-- **关于**：查看应用说明与控制面板、后台服务版本。
+- **维护**：查看服务与 VIIPER 的运行状态与版本，查看、刷新或清除日志，重启 VIIPER，查看应用说明与版本。
+- **设置**：选择发给手机的局域网 IP（多网卡时固定一个地址，自动或手动指定）。
 
 ## 安全
 
-- 局域网内的所有业务数据都用 **AES-256-GCM** 加密；配对使用 ECDH 与双向 HMAC 证明。
+- 局域网内的所有业务数据都走 **TLS**（TLS 1.3，旧系统自动降到 TLS 1.2）；服务端使用自签证书，手机在配对时固定证书 SHA-256，防止连到假服务器。
 - Windows 密码**只在手机**保存，由 Android Keystore 中的指纹密钥保护；电脑端不落盘。
-- 配对 token 一次性、5 分钟有效；手机校验服务公钥，防止连到假服务器。
-- 未配对的设备无法建立会话；服务只接受活动控制台会话的解锁请求。
+- 配对 token 一次性、5 分钟有效；配对成功后服务端签发设备令牌，后续 `wss://` 连接用 `Authorization: Bearer` 认证。
+- 未配对的设备无法建立会话；服务只接受 session 0 或活动控制台会话的解锁请求。
+- 从旧版本升级后，服务会为已有配置补生成 TLS 证书，旧配对记录不再可用；手机需要重新扫码配对。
 
-完整的安全模型与边界见 [docs/security.md](docs/security.md)。
+完整的安全模型与边界见 [docs/README.md 的安全模型](docs/README.md#安全模型)。
 
 ## 工作原理
 
-手机把原始触点和旋钮旋转加密后发给电脑，电脑通过 VIIPER + usbip-win2 把它们变成两块标准 USB HID 设备。Windows 因此用原生触控板与 Radial 栈识别手势，而不是在应用层模拟。协议与实现细节见 [docs/architecture.md](docs/architecture.md)。
+手机把原始触点和旋钮旋转加密后发给电脑，电脑通过 VIIPER + usbip-win2 把它们变成两块标准 USB HID 设备。Windows 因此用原生触控板与 Radial 栈识别手势，而不是在应用层模拟。协议与实现细节见 [docs/README.md 的工作原理](docs/README.md#工作原理)。
 
 ## 已知限制
 
@@ -168,7 +171,7 @@ Get-Content "$env:ProgramData\Utochpad\logs\service-*.log" -Tail 50
   - 若已拒绝：设置 → 应用 → Utochpad → 权限 → 本地网络（或“附近的设备”）→ 允许。
 - 手机与电脑是否同一网段；路由器是否开启 AP 隔离/访客网络。
 - 防火墙是否放行 TCP 42800（专用/域网络）。
-- 在面板上重新“开始配对”，确认二维码中的 IP 是电脑当前局域网地址。
+- 在面板“配对手机”页确认二维码中的 IP 是电脑当前局域网地址（未配对时自动显示；已配对时点“重新配对”换新码）；多网卡时先在面板“设置”中固定正确的 IP。
 - 手机 App 必须在前台；切后台会主动断开。
 
 ### 触控板 / Radial 无法启动
@@ -185,11 +188,12 @@ Get-Content "$env:ProgramData\Utochpad\logs\service-*.log" -Tail 50
 
 ### 解除配对后手机仍显示旧电脑
 
-- 手机端“设置 → 解除配对”会清空本机配对与密码；电脑端“解除配对”会删除服务端记录。两端都执行一次最干净。
+- 手机端“设置 → 解除配对”会清空本机配对与密码；电脑端没有解除配对入口，下一次配对会覆盖服务端的旧记录。
+- 想彻底清空电脑端的配对数据，可在停止服务后删除 `%ProgramData%\Utochpad\config.json`，再重新配对。
 
 ## 第三方组件
 
-- [VIIPER](https://github.com/Alia5/VIIPER) — 虚拟 USB 设备服务器（GPLv3）。自定义设备源码位于 `Windows/viiper/`，与上游最新源码一起编译、分发。
+- [VIIPER](https://github.com/Alia5/VIIPER) — 虚拟 USB 设备服务器（GPLv3）。自定义设备源码位于 `Windows/viiper/`，与固定 commit 的上游源码一起编译、分发。
 - [Lithnet.CredentialProvider](https://github.com/lithnet/windows-credential-provider) — 凭据提供程序封装，以 git 子模块引入。
 - [usbip-win2](https://github.com/vadimgrn/usbip-win2) — Windows 的 USB/IP 驱动。
 - [QRCoder](https://github.com/codebude/QRCoder)、[OkHttp](https://square.github.io/okhttp/)、[ZXing Android Embedded](https://github.com/journeyapps/zxing-android-embedded)。
@@ -211,6 +215,6 @@ MIT 全文随安装包分发，见 `Windows/installer/THIRD-PARTY-NOTICES.txt`�
 
 本仓库源码（Android 应用、Windows 服务与面板等）以 [Apache License 2.0](LICENSE) 授权，Copyright (c) 2026 Xiaoyang Liu。
 
-例外：`Windows/viiper/`（VIIPER 设备覆盖层）以 [GPL-3.0](Windows/viiper/LICENSE) 授权。该目录代码是 [Alia5/VIIPER](https://github.com/Alia5/VIIPER)（GPL-3.0）的衍生作品，与上游最新源码一同编译为 `viiper.exe` 分发。
+例外：`Windows/viiper/`（VIIPER 设备覆盖层）以 [GPL-3.0](Windows/viiper/LICENSE) 授权。该目录代码是 [Alia5/VIIPER](https://github.com/Alia5/VIIPER)（GPL-3.0）的衍生作品，与固定 commit 的上游源码一同编译为 `viiper.exe` 分发。
 
 安装包同时聚合两者，`LICENSE-APACHE-2.0.txt` 与 `GPL-3.0.txt` 随包安装；第三方组件许可见 `Windows/installer/THIRD-PARTY-NOTICES.txt`。

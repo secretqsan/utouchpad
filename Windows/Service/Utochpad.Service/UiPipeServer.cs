@@ -1,24 +1,26 @@
 using System.IO.Pipes;
+using StreamJsonRpc;
+using Utochpad.Contracts;
 using Utochpad.Service.Protocol;
 
 namespace Utochpad.Service;
 
-/// <summary>
-/// Local administration endpoint for the control panel.
-/// </summary>
 public sealed class UiPipeServer : BackgroundService
 {
     private readonly PhoneHub _hub;
     private readonly ViiperManager _viiper;
+    private readonly DataPaths _paths;
     private readonly ILogger<UiPipeServer> _logger;
 
     public UiPipeServer(
         PhoneHub hub,
         ViiperManager viiper,
+        DataPaths paths,
         ILogger<UiPipeServer> logger)
     {
         _hub = hub;
         _viiper = viiper;
+        _paths = paths;
         _logger = logger;
     }
 
@@ -37,16 +39,15 @@ public sealed class UiPipeServer : BackgroundService
         {
             try
             {
-                using var document = await PipeJson.ReadAsync(pipe, stoppingToken).ConfigureAwait(false);
-                if (document is null)
-                    return;
-
-                var request = PipeJson.Deserialize<PipeRequest>(document);
-                if (request is null)
-                    return;
-
-                PipeResponse response = await DispatchAsync(request, stoppingToken).ConfigureAwait(false);
-                await PipeJson.WriteAsync(pipe, response, stoppingToken).ConfigureAwait(false);
+                // Expose only the IUiRpc surface; passing the BackgroundService
+                // itself would also make StartAsync/StopAsync/Dispose callable
+                // by any local client allowed to open the pipe.
+                using var rpc = JsonRpc.Attach(
+                    pipe, new UiRpcTarget(_hub, _viiper, _paths));
+                await rpc.Completion.WaitAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -54,47 +55,62 @@ public sealed class UiPipeServer : BackgroundService
             }
         }
     }
+}
 
-    private async Task<PipeResponse> DispatchAsync(PipeRequest request, CancellationToken cancellationToken)
+internal sealed class UiRpcTarget : IUiRpc
+{
+    private readonly PhoneHub _hub;
+    private readonly ViiperManager _viiper;
+    private readonly DataPaths _paths;
+
+    public UiRpcTarget(PhoneHub hub, ViiperManager viiper, DataPaths paths)
     {
-        switch (request.Method)
-        {
-            case PipeMethods.Status:
-                return PipeResponse.Success(request.Id, _hub.GetStatus());
-
-            case PipeMethods.PairBegin:
-                return PipeResponse.Success(request.Id, _hub.BeginPairing());
-
-            case PipeMethods.PairCancel:
-                _hub.CancelPairing();
-                return PipeResponse.Success(request.Id);
-
-            case PipeMethods.PairUnpair:
-                await _hub.UnpairAsync(cancellationToken).ConfigureAwait(false);
-                return PipeResponse.Success(request.Id);
-
-            case PipeMethods.PasswordSet:
-            {
-                var password = request.StringParam("password");
-                if (string.IsNullOrEmpty(password))
-                    return PipeResponse.Failure(request.Id, "密码不能为空");
-
-                var (ok, error) = await _hub.SetPasswordAsync(password, cancellationToken).ConfigureAwait(false);
-                return ok
-                    ? PipeResponse.Success(request.Id)
-                    : PipeResponse.Failure(request.Id, error ?? "手机未确认");
-            }
-
-            case PipeMethods.ViiperRestart:
-            {
-                await _viiper.RestartAsync(cancellationToken).ConfigureAwait(false);
-                return _viiper.IsProcessRunning
-                    ? PipeResponse.Success(request.Id)
-                    : PipeResponse.Failure(request.Id, _viiper.LastError ?? "VIIPER 未运行");
-            }
-
-            default:
-                return PipeResponse.Failure(request.Id, $"未知方法: {request.Method}");
-        }
+        _hub = hub;
+        _viiper = viiper;
+        _paths = paths;
     }
+
+    public Task<UiStatus> GetStatusAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(_hub.GetStatus());
+
+    public Task<PairInfo> BeginPairingAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(_hub.BeginPairing());
+
+    public async Task SetPasswordAsync(string password, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(password))
+            throw new InvalidOperationException("密码不能为空");
+
+        var (ok, error) = await _hub.SetPasswordAsync(password, cancellationToken).ConfigureAwait(false);
+        if (!ok)
+            throw new InvalidOperationException(error ?? "手机未确认");
+    }
+
+    public async Task RestartViiperAsync(CancellationToken cancellationToken)
+    {
+        await _viiper.RestartAsync(cancellationToken).ConfigureAwait(false);
+        if (!_viiper.IsProcessRunning)
+            throw new InvalidOperationException(_viiper.LastError ?? "VIIPER 未运行");
+    }
+
+    public Task SetPreferredHostAsync(string? host, CancellationToken cancellationToken)
+    {
+        var (ok, error) = _hub.SetPreferredHost(string.IsNullOrEmpty(host) ? null : host);
+        if (!ok)
+            throw new InvalidOperationException(error ?? "设置失败");
+
+        return Task.CompletedTask;
+    }
+
+    public Task<LogSnapshot> ReadLogsAsync(string? file, CancellationToken cancellationToken)
+    {
+        var (snapshot, error) = LogFiles.Read(_paths.LogDirectory, file);
+        if (snapshot is null)
+            throw new InvalidOperationException(error ?? "读取日志失败");
+
+        return Task.FromResult(snapshot);
+    }
+
+    public Task<ClearLogsResult> ClearLogsAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(LogFiles.Clear(_paths.LogDirectory));
 }

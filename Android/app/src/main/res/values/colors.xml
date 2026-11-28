@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Matches the Miuix dark sheet, the default appearance. -->
     <color name="window_background">#FF000000</color>
 </resources>

@@ -1,19 +1,14 @@
 using System.Net.WebSockets;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Utochpad.Service.Crypto;
 using Utochpad.Service.Protocol;
 
 namespace Utochpad.Service;
 
-/// <summary>An authenticated, encrypted phone connection.</summary>
 public sealed class PhoneSession
 {
     private readonly WebSocket _socket;
     private readonly ViiperManager _viiper;
-    private readonly AeadSession _sendCrypto;
-    private readonly AeadSession _receiveCrypto;
     private readonly ILogger _logger;
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -26,21 +21,16 @@ public sealed class PhoneSession
 
     private volatile bool _connected;
     private volatile bool _passwordSet;
-    private volatile string? _activeMode;
-    private volatile string? _pendingUnlockUser;
+    private volatile bool _inputActive;
 
     public PhoneSession(
         WebSocket socket,
         ViiperManager viiper,
-        AeadSession sendCrypto,
-        AeadSession receiveCrypto,
         bool passwordSet,
         ILogger logger)
     {
         _socket = socket;
         _viiper = viiper;
-        _sendCrypto = sendCrypto;
-        _receiveCrypto = receiveCrypto;
         _passwordSet = passwordSet;
         _logger = logger;
     }
@@ -48,8 +38,6 @@ public sealed class PhoneSession
     public bool IsConnected => _connected && _socket.State == WebSocketState.Open;
 
     public bool PasswordSet => _passwordSet;
-
-    public string? PendingUnlockUser => _pendingUnlockUser;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -61,48 +49,38 @@ public sealed class PhoneSession
             {
                 var (type, data, count) = await ReceiveAsync(cancellationToken).ConfigureAwait(false);
                 if (type == WebSocketMessageType.Close)
-                    break;
-                if (type != WebSocketMessageType.Binary)
-                    continue;
-
-                byte[] plaintext;
-                try
                 {
-                    plaintext = _receiveCrypto.Open(data.AsSpan(0, count));
-                }
-                catch (CryptographicException ex)
-                {
-                    _logger.LogWarning(ex, "Rejected a frame with invalid authentication");
-                    break;
-                }
-
-                if (plaintext.Length == 0)
-                    continue;
-
-                switch (plaintext[0])
-                {
-                    case PhonePayloadType.Control:
-                        await HandleControlAsync(plaintext.AsMemory(1), cancellationToken).ConfigureAwait(false);
-                        break;
-
-                    // The touchpad and radial knob share a page and are attached
-                    // to the same virtual bus, so each payload type is routed to
-                    // its own device whenever that device is present.
-                    case PhonePayloadType.Ptp:
-                    case PhonePayloadType.Radial:
-                        await ForwardInputAsync(plaintext[0], plaintext.AsMemory(1), cancellationToken)
+                    try
+                    {
+                        await _socket.CloseOutputAsync(
+                            WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None)
                             .ConfigureAwait(false);
-                        break;
+                    }
+                    catch
+                    {
+                    }
+                    break;
                 }
+
+                if (type == WebSocketMessageType.Text)
+                {
+                    var text = Encoding.UTF8.GetString(data, 0, count);
+                    await HandleControlAsync(text, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (type != WebSocketMessageType.Binary || count == 0)
+                    continue;
+
+                await ForwardInputAsync(data[0], data.AsMemory(1, count - 1), cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
         {
-            // shutdown
         }
-        catch (WebSocketException ex)
+        catch (WebSocketException)
         {
-            _logger.LogDebug(ex, "Phone socket closed");
         }
         catch (Exception ex)
         {
@@ -111,7 +89,7 @@ public sealed class PhoneSession
         finally
         {
             _connected = false;
-            _activeMode = null;
+            _inputActive = false;
             FailPending("手机连接已断开");
             // Device teardown is owned by PhoneHub: if this session was already
             // replaced by a newer connection, leaving here would tear down the
@@ -134,7 +112,6 @@ public sealed class PhoneSession
                 return (false, null, "已有手机验证请求正在进行");
 
             _pendingUnlock = tcs;
-            _pendingUnlockUser = username;
             _pendingUnlockId = id;
         }
 
@@ -152,35 +129,19 @@ public sealed class PhoneSession
             if (!sent)
                 return (false, null, "无法向手机发送验证请求");
 
-            var delay = Task.Delay(TimeSpan.FromSeconds(timeoutSeconds), cancellationToken);
-            var winner = await Task.WhenAny(tcs.Task, delay).ConfigureAwait(false);
-
-            // WhenAny also returns the delay task when the token was canceled
-            // or the timer fired. A response that completed at the same moment
-            // still wins, and a cancellation is not a phone-side timeout.
-            if (winner == delay && !tcs.Task.IsCompleted)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                    return (false, null, "请求已取消");
-
-                try
-                {
-                    await SendControlAsync(new WsControlMessage
-                    {
-                        T = WsMessageTypes.CancelUnlock,
-                        Id = id,
-                    }, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // best effort
-                }
-
-                return (false, null, "手机验证超时");
-            }
-
-            var result = await tcs.Task.ConfigureAwait(false);
+            var result = await tcs.Task
+                .WaitAsync(TimeSpan.FromSeconds(timeoutSeconds), cancellationToken)
+                .ConfigureAwait(false);
             return (result.Ok, result.Password, result.Error);
+        }
+        catch (TimeoutException)
+        {
+            await SendControlAsync(new WsControlMessage
+            {
+                T = WsMessageTypes.CancelUnlock,
+                Id = id,
+            }, CancellationToken.None).ConfigureAwait(false);
+            return (false, null, "手机验证超时");
         }
         catch (OperationCanceledException)
         {
@@ -193,7 +154,6 @@ public sealed class PhoneSession
                 if (ReferenceEquals(_pendingUnlock, tcs))
                 {
                     _pendingUnlock = null;
-                    _pendingUnlockUser = null;
                     _pendingUnlockId = null;
                 }
             }
@@ -223,16 +183,13 @@ public sealed class PhoneSession
             if (!sent)
                 return (false, "无法向手机发送密码");
 
-            var delay = Task.Delay(TimeSpan.FromSeconds(90), cancellationToken);
-            var winner = await Task.WhenAny(tcs.Task, delay).ConfigureAwait(false);
-            if (winner == delay && !tcs.Task.IsCompleted)
-            {
-                return cancellationToken.IsCancellationRequested
-                    ? (false, "请求已取消")
-                    : (false, "手机端确认超时");
-            }
-
-            return await tcs.Task.ConfigureAwait(false);
+            return await tcs.Task
+                .WaitAsync(TimeSpan.FromSeconds(90), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return (false, "手机端确认超时");
         }
         catch (OperationCanceledException)
         {
@@ -253,34 +210,26 @@ public sealed class PhoneSession
         ReadOnlyMemory<byte> frame,
         CancellationToken cancellationToken)
     {
-        if (_viiper.CanWrite(payloadType))
-        {
-            await _viiper.WriteFrameAsync(payloadType, frame).ConfigureAwait(false);
-            return;
-        }
-
-        // The devices can disappear under a live phone session (the panel's
-        // restart action, a VIIPER crash). Tell the phone once so it can leave
-        // its "ready" state and re-enter the mode instead of streaming into a
-        // void.
-        if (_activeMode is null)
+        if (await _viiper.WriteFrameAsync(payloadType, frame).ConfigureAwait(false))
             return;
 
-        _activeMode = null;
+        if (!_inputActive)
+            return;
+
+        _inputActive = false;
         await SendControlAsync(new WsControlMessage
         {
-            T = WsMessageTypes.ModeError,
-            Mode = UtochpadConstants.ModeInput,
-            Message = "输入组件已重启，请重试。",
+            T = WsMessageTypes.InputError,
+            Message = "VIIPER 已重启，请重试。",
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task HandleControlAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    private async Task HandleControlAsync(string payload, CancellationToken cancellationToken)
     {
         WsControlMessage? message;
         try
         {
-            message = JsonSerializer.Deserialize<WsControlMessage>(payload.Span, JsonDefaults.Options);
+            message = JsonSerializer.Deserialize<WsControlMessage>(payload, JsonDefaults.Options);
         }
         catch
         {
@@ -297,16 +246,18 @@ public sealed class PhoneSession
                 break;
 
             case WsMessageTypes.SetPasswordResult:
-                if (message.Ok == true)
-                    _passwordSet = true;
-
                 TaskCompletionSource<(bool Ok, string? Error)>? setPassword;
-                lock (_pendingGate) setPassword = _pendingSetPassword;
+                lock (_pendingGate)
+                {
+                    setPassword = _pendingSetPassword;
+                    if (setPassword is not null && message.Ok == true)
+                        _passwordSet = true;
+                }
                 setPassword?.TrySetResult((message.Ok == true, message.Error));
                 break;
 
-            case WsMessageTypes.EnterMode:
-                await EnterModeAsync(message.Mode, cancellationToken).ConfigureAwait(false);
+            case WsMessageTypes.StartInput:
+                await StartInputAsync(cancellationToken).ConfigureAwait(false);
                 break;
         }
     }
@@ -322,60 +273,50 @@ public sealed class PhoneSession
             pendingId = _pendingUnlockId;
         }
 
-        if (pending is null)
-            return;
-
-        if (!string.IsNullOrEmpty(message.Id) && message.Id != pendingId)
+        if (pending is null || message.Id != pendingId)
             return;
 
         string? password = null;
+        string? error = message.Error;
         if (message.Ok == true && !string.IsNullOrEmpty(message.PasswordB64))
         {
             try
             {
                 password = Encoding.UTF8.GetString(Convert.FromBase64String(message.PasswordB64));
             }
-            catch
+            catch (FormatException)
             {
-                password = null;
+                error = "手机返回了无效的密码";
             }
         }
 
         pending.TrySetResult(new UnlockResult(
             message.Ok == true && password is not null,
             password,
-            message.Error));
+            error));
     }
 
-    private async Task EnterModeAsync(string? mode, CancellationToken cancellationToken)
+    private async Task StartInputAsync(CancellationToken cancellationToken)
     {
-        // Mode validity lives in ViiperManager: an unknown mode comes back as a
-        // failed EnterMode with the same error message the phone already shows.
-        var (ok, error) = await _viiper.EnterModeAsync(mode, cancellationToken).ConfigureAwait(false);
-        _activeMode = ok ? mode : null;
+        var (ok, error) = await _viiper.StartInputAsync(cancellationToken).ConfigureAwait(false);
+        _inputActive = ok;
 
         await SendControlAsync(ok
-            ? new WsControlMessage { T = WsMessageTypes.ModeReady, Mode = mode }
-            : new WsControlMessage { T = WsMessageTypes.ModeError, Mode = mode, Message = error },
+            ? new WsControlMessage { T = WsMessageTypes.InputReady }
+            : new WsControlMessage { T = WsMessageTypes.InputError, Message = error },
             cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> SendControlAsync(WsControlMessage message, CancellationToken cancellationToken)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(message, JsonDefaults.Options);
-        return await SendFrameAsync(PhonePayloadType.Control, json, cancellationToken).ConfigureAwait(false);
+        return await SendTextAsync(json, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<bool> SendFrameAsync(byte payloadType, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
+    private async Task<bool> SendTextAsync(ReadOnlyMemory<byte> json, CancellationToken cancellationToken)
     {
         if (_socket.State != WebSocketState.Open)
             return false;
-
-        var plaintext = new byte[1 + body.Length];
-        plaintext[0] = payloadType;
-        body.CopyTo(plaintext.AsMemory(1));
-
-        var frame = _sendCrypto.Seal(plaintext);
 
         await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -383,12 +324,12 @@ public sealed class PhoneSession
             if (_socket.State != WebSocketState.Open)
                 return false;
 
-            await _socket.SendAsync(frame, WebSocketMessageType.Binary, true, cancellationToken).ConfigureAwait(false);
+            await _socket.SendAsync(json, WebSocketMessageType.Text, true, cancellationToken)
+                .ConfigureAwait(false);
             return true;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            _logger.LogDebug(ex, "Failed to send frame to phone");
             return false;
         }
         finally
@@ -440,7 +381,6 @@ public sealed class PhoneSession
         {
             unlock = _pendingUnlock;
             setPassword = _pendingSetPassword;
-            _pendingUnlockUser = null;
         }
 
         unlock?.TrySetResult(new UnlockResult(false, null, error));
@@ -449,6 +389,7 @@ public sealed class PhoneSession
 
     public async Task CloseAsync(CancellationToken cancellationToken = default)
     {
+        _connected = false;
         try
         {
             if (_socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
@@ -459,7 +400,6 @@ public sealed class PhoneSession
         }
         catch
         {
-            // best effort
         }
 
         FailPending("手机连接已断开");

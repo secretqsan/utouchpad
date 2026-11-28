@@ -1,12 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  The scan screen is the camera preview and nothing else: no dimmed window,
-  no frame, no laser line, no detection dots, no hint text.
-
-  The ViewfinderView must stay in the layout (DecoratedBarcodeView throws
-  without it); its overlay is switched off through attributes instead.
-  The status TextView is omitted on purpose - setStatusText() null-checks.
--->
 <merge xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 

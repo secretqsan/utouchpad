@@ -2,19 +2,19 @@ package com.secretqsan.utochpad.ui
 
 import android.app.Activity
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.secretqsan.utochpad.UtochpadController
 import com.secretqsan.utochpad.data.AppTheme
 import com.secretqsan.utochpad.ui.theme.UtochpadTheme
 
 @Composable
 fun UtochpadApp(controller: UtochpadController) {
-    val state by controller.state.collectAsState()
+    val state by controller.state.collectAsStateWithLifecycle()
     val dark = state.theme == AppTheme.Dark
 
     UtochpadTheme(darkTheme = dark) {
@@ -29,19 +29,14 @@ fun UtochpadApp(controller: UtochpadController) {
     }
 }
 
-/**
- * Keeps the system bar icons readable when the appearance setting changes while
- * an activity is alive.
- */
 @Composable
 internal fun SystemBarsAppearance(darkTheme: Boolean) {
     val view = LocalView.current
     val activity = LocalContext.current as? Activity ?: return
 
-    DisposableEffect(activity, view, darkTheme) {
+    SideEffect {
         val controller = WindowCompat.getInsetsController(activity.window, view)
         controller.isAppearanceLightStatusBars = !darkTheme
         controller.isAppearanceLightNavigationBars = !darkTheme
-        onDispose { }
     }
 }

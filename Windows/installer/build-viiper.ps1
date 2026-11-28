@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds viiper.exe from the latest upstream VIIPER revision plus the
+    Builds viiper.exe from a pinned upstream VIIPER revision plus the
     utochpad device overlay.
 
 .DESCRIPTION
@@ -9,8 +9,8 @@
     .build\viiper\<sha> (never committed). The contents of Windows\viiper\
     are then copied over that checkout and the binary is built from it.
 
-    Each build resolves the newest commit on the upstream default branch.
-    Pass -UpstreamSha to build a specific commit instead.
+    The upstream commit is VIIPER_SHA in the repository root .env file.
+    Pass -UpstreamSha to override it.
 
 .PARAMETER OutDir
     Output directory. Default: .build\viiper
@@ -20,8 +20,8 @@
     Default: utochpad-<short sha>
 
 .PARAMETER UpstreamSha
-    Build a specific upstream commit (full 40-character SHA) instead of the
-    latest revision of the upstream default branch.
+    Build a specific upstream commit (full 40-character SHA). Defaults to
+    VIIPER_SHA in the repository root .env file.
 
 .PARAMETER ForceFetch
     Re-download the upstream source even when the cache already exists.
@@ -50,25 +50,14 @@ Set-StrictMode -Version Latest
 $scriptRoot = $PSScriptRoot
 $windowsRoot = Split-Path -Parent $scriptRoot
 $repoRoot = Split-Path -Parent $windowsRoot
-if (-not $repoRoot) { $repoRoot = (Get-Location).Path }
 $overlayDir = Join-Path $windowsRoot 'viiper'
 
-if ($UpstreamSha) {
-    $sha = $UpstreamSha.Trim().ToLowerInvariant()
-    if ($sha -notmatch '^[0-9a-f]{40}$') {
-        throw "UpstreamSha must be a full 40-character commit SHA, got '$UpstreamSha'"
-    }
+if (-not $UpstreamSha) {
+    $UpstreamSha = ((Get-Content -LiteralPath (Join-Path $repoRoot '.env') -Encoding UTF8) -match '^VIIPER_SHA=') -replace '^VIIPER_SHA=', ''
 }
-else {
-    Write-Host 'Resolving latest Alia5/VIIPER commit...'
-    $lsRemote = & git ls-remote 'https://github.com/Alia5/VIIPER.git' HEAD
-    if ($LASTEXITCODE -ne 0) {
-        throw "git ls-remote failed with exit code $LASTEXITCODE"
-    }
-    $sha = ('{0}' -f ($lsRemote -split '\s+')[0]).Trim().ToLowerInvariant()
-    if ($sha -notmatch '^[0-9a-f]{40}$') {
-        throw "Could not resolve the latest VIIPER commit, got '$sha'"
-    }
+$sha = "$UpstreamSha".Trim().ToLowerInvariant()
+if ($sha -notmatch '^[0-9a-f]{40}$') {
+    throw "VIIPER_SHA must be a full 40-character commit SHA, got '$sha'"
 }
 $shortSha = $sha.Substring(0, 7)
 if (-not $Version) { $Version = "utochpad-$shortSha" }

@@ -10,6 +10,7 @@ import (
 	"github.com/Alia5/VIIPER/device/radial"
 	"github.com/Alia5/VIIPER/internal/server/api"
 	"github.com/Alia5/VIIPER/internal/server/api/handler"
+	"github.com/Alia5/VIIPER/usbip"
 	"github.com/Alia5/VIIPER/viiperclient"
 	"github.com/Alia5/VIIPER/virtualbus"
 	"github.com/stretchr/testify/assert"
@@ -128,6 +129,47 @@ func TestInputReports(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tc.expectedReport, got)
+		})
+	}
+}
+
+func TestQueuedTransitionsAndLargeDeltas(t *testing.T) {
+	tests := []struct {
+		name   string
+		states []radial.InputState
+	}{
+		{
+			name: "button press and release stay separate",
+			states: []radial.InputState{
+				{Buttons: radial.BtnPrimary},
+				{},
+			},
+		},
+		{
+			name: "combined delta beyond one report stays queued",
+			states: []radial.InputState{
+				{Dial: 3000},
+				{Dial: 2500},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev, err := radial.New(nil)
+			if !assert.NoError(t, err) {
+				return
+			}
+			for _, state := range tt.states {
+				dev.UpdateInputState(state)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			for _, want := range tt.states {
+				got := dev.HandleTransfer(ctx, 1, usbip.DirIn, nil)
+				assert.Equal(t, want.BuildReport(), got)
+			}
 		})
 	}
 }

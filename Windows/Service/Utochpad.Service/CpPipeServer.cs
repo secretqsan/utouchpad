@@ -2,13 +2,12 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using StreamJsonRpc;
+using Utochpad.Contracts;
 using Utochpad.Service.Protocol;
 
 namespace Utochpad.Service;
 
-/// <summary>
-/// Named-pipe endpoint used by the credential provider: one request, one response.
-/// </summary>
 public sealed class CpPipeServer : BackgroundService
 {
     private readonly PhoneHub _hub;
@@ -41,31 +40,23 @@ public sealed class CpPipeServer : BackgroundService
     /// </summary>
     private bool IsClientSessionAllowed(NamedPipeServerStream pipe)
     {
-        try
+        if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out var clientSession))
         {
-            if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out var clientSession))
-            {
-                _logger.LogWarning(
-                    "Could not read the CP pipe client session (error {Error}); allowing the request",
-                    Marshal.GetLastWin32Error());
-                return true;
-            }
-
-            var consoleSession = WTSGetActiveConsoleSessionId();
-            if (clientSession == 0 || clientSession == consoleSession)
-                return true;
-
             _logger.LogWarning(
-                "Rejected CP pipe client from session {ClientSession}; active console session is {ConsoleSession}",
-                clientSession,
-                consoleSession);
+                "Could not read the CP pipe client session (error {Error}); rejecting the request",
+                Marshal.GetLastWin32Error());
             return false;
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not verify the CP pipe client session");
+
+        var consoleSession = WTSGetActiveConsoleSessionId();
+        if (clientSession == 0 || clientSession == consoleSession)
             return true;
-        }
+
+        _logger.LogWarning(
+            "Rejected CP pipe client from session {ClientSession}; active console session is {ConsoleSession}",
+            clientSession,
+            consoleSession);
+        return false;
     }
 
     private async Task HandleAsync(NamedPipeServerStream pipe, CancellationToken stoppingToken)
@@ -74,50 +65,67 @@ public sealed class CpPipeServer : BackgroundService
         {
             try
             {
-                if (!IsClientSessionAllowed(pipe))
-                {
-                    await PipeJson.WriteAsync(pipe, new CpUnlockResponse
-                    {
-                        Ok = false,
-                        Error = "此会话无权请求解锁",
-                    }, stoppingToken).ConfigureAwait(false);
-                    return;
-                }
-
-                using var document = await PipeJson.ReadAsync(pipe, stoppingToken).ConfigureAwait(false);
-                if (document is null)
-                    return;
-
-                var request = PipeJson.Deserialize<CpUnlockRequest>(document);
-                if (request is null || request.Method != "unlock")
-                {
-                    await PipeJson.WriteAsync(pipe, new CpUnlockResponse
-                    {
-                        Ok = false,
-                        Error = "无效的凭据请求",
-                    }, stoppingToken).ConfigureAwait(false);
-                    return;
-                }
-
-                _logger.LogInformation(
-                    "Credential provider requested unlock for {Domain}\\{User}",
-                    request.Domain,
-                    request.Username);
-
-                var (ok, password, error) = await _hub.RequestUnlockAsync(request, stoppingToken).ConfigureAwait(false);
-
-                await PipeJson.WriteAsync(pipe, new CpUnlockResponse
-                {
-                    Id = request.Id,
-                    Ok = ok,
-                    PasswordB64 = password is null ? null : Convert.ToBase64String(Encoding.UTF8.GetBytes(password)),
-                    Error = error,
-                }, stoppingToken).ConfigureAwait(false);
+                var sessionAllowed = IsClientSessionAllowed(pipe);
+                using var rpc = JsonRpc.Attach(
+                    pipe, new CpRpcTarget(_hub, sessionAllowed, _logger));
+                await rpc.Completion.WaitAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Credential provider pipe request failed");
             }
         }
+    }
+}
+
+internal sealed class CpRpcTarget : ICpRpc
+{
+    private readonly PhoneHub _hub;
+    private readonly bool _sessionAllowed;
+    private readonly ILogger _logger;
+
+    public CpRpcTarget(PhoneHub hub, bool sessionAllowed, ILogger logger)
+    {
+        _hub = hub;
+        _sessionAllowed = sessionAllowed;
+        _logger = logger;
+    }
+
+    public async Task<CpUnlockResponse> RequestUnlockAsync(
+        CpUnlockRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!_sessionAllowed)
+        {
+            return new CpUnlockResponse
+            {
+                Ok = false,
+                Error = "此会话无权请求解锁",
+            };
+        }
+
+        if (request is null)
+        {
+            return new CpUnlockResponse
+            {
+                Ok = false,
+                Error = "无效的凭据请求",
+            };
+        }
+
+        var (ok, password, error) = await _hub.RequestUnlockAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new CpUnlockResponse
+        {
+            Ok = ok,
+            PasswordB64 = password is null
+                ? null
+                : Convert.ToBase64String(Encoding.UTF8.GetBytes(password)),
+            Error = error,
+        };
     }
 }

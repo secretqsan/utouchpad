@@ -1,24 +1,18 @@
 using System.IO.Pipes;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
+using StreamJsonRpc;
+using Utochpad.Contracts;
 
 namespace Utochpad.Panel.Services;
 
 public sealed class UiPipeClient
 {
-    private const string PipeName = "utochpad-ui";
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
-    {
-        PropertyNameCaseInsensitive = true,
-    };
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private bool _errorDismissed;
 
     public UiStatus? Status { get; private set; }
     public string? Error { get; private set; }
-    public int PairingEpoch { get; private set; }
 
     public event EventHandler? Updated;
 
@@ -29,13 +23,16 @@ public sealed class UiPipeClient
 
         try
         {
-            Status = await SendAsync<UiStatus>("status", timeout: TimeSpan.FromSeconds(10));
+            Status = await InvokeAsync(
+                (rpc, cancellationToken) => rpc.GetStatusAsync(cancellationToken),
+                DefaultTimeout).ConfigureAwait(false);
             Error = null;
             _errorDismissed = false;
         }
-        catch (Exception ex) when (
-            ex is IOException or InvalidOperationException or JsonException or TimeoutException)
+        catch (Exception ex)
         {
+            // The poll timer runs from an async void handler: nothing may escape
+            // here, or the panel process goes down with it.
             Status = null;
             if (!_errorDismissed)
                 Error = ex.Message;
@@ -55,78 +52,73 @@ public sealed class UiPipeClient
     }
 
     public Task<PairInfo> BeginPairingAsync() =>
-        SendAsync<PairInfo>("pair.begin");
-
-    public async Task CancelPairingAsync()
-    {
-        await SendAsync<object>("pair.cancel");
-        await RefreshAsync();
-    }
-
-    public async Task UnpairAsync()
-    {
-        await SendAsync<object>("pair.unpair");
-        PairingEpoch++;
-        await RefreshAsync();
-    }
+        InvokeAsync(
+            (rpc, cancellationToken) => rpc.BeginPairingAsync(cancellationToken),
+            DefaultTimeout);
 
     public async Task SetPasswordAsync(string password)
     {
-        await SendAsync<object>("password.set", new { password }, TimeSpan.FromSeconds(110));
-        await RefreshAsync();
+        await InvokeAsync(
+            (rpc, cancellationToken) => rpc.SetPasswordAsync(password, cancellationToken),
+            TimeSpan.FromSeconds(110)).ConfigureAwait(false);
+        await RefreshAsync().ConfigureAwait(false);
     }
 
     public async Task RestartViiperAsync()
     {
-        await SendAsync<object>("viiper.restart", timeout: TimeSpan.FromSeconds(35));
-        await RefreshAsync();
+        await InvokeAsync(
+            (rpc, cancellationToken) => rpc.RestartViiperAsync(cancellationToken),
+            TimeSpan.FromSeconds(35)).ConfigureAwait(false);
+        await RefreshAsync().ConfigureAwait(false);
     }
 
-    private async Task<T> SendAsync<T>(
-        string method,
-        object? parameters = null,
-        TimeSpan? timeout = null)
+    public async Task SetPreferredHostAsync(string? host)
     {
-        using var cancellation = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(10));
-        var id = Guid.NewGuid().ToString("N");
+        await InvokeAsync(
+            (rpc, cancellationToken) => rpc.SetPreferredHostAsync(host, cancellationToken),
+            DefaultTimeout).ConfigureAwait(false);
+        await RefreshAsync().ConfigureAwait(false);
+    }
+
+    public Task<LogSnapshot> ReadLogsAsync(string? file = null) =>
+        InvokeAsync(
+            (rpc, cancellationToken) => rpc.ReadLogsAsync(file, cancellationToken),
+            DefaultTimeout);
+
+    public Task<ClearLogsResult> ClearLogsAsync() =>
+        InvokeAsync(
+            (rpc, cancellationToken) => rpc.ClearLogsAsync(cancellationToken),
+            DefaultTimeout);
+
+    private static async Task<T> InvokeAsync<T>(
+        Func<IUiRpc, CancellationToken, Task<T>> call,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
 
         try
         {
             await using var pipe = new NamedPipeClientStream(
                 ".",
-                PipeName,
+                UtochpadNames.PipeUi,
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous);
-            await pipe.ConnectAsync(2000, cancellation.Token);
+            await pipe.ConnectAsync(2000, timeoutCts.Token).ConfigureAwait(false);
 
-            await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true);
-            using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
-
-            var request = JsonSerializer.Serialize(new PipeRequest(id, method, parameters), JsonOptions);
-            await writer.WriteLineAsync(request.AsMemory(), cancellation.Token);
-            await writer.FlushAsync(cancellation.Token);
-
-            var line = await reader.ReadLineAsync(cancellation.Token);
-            if (string.IsNullOrEmpty(line))
-                throw new IOException("Utochpad 服务没有响应");
-
-            var response = JsonSerializer.Deserialize<PipeResponse>(line, JsonOptions)
-                ?? throw new JsonException("无法解析服务响应");
-            if (!string.Equals(response.Id, id, StringComparison.Ordinal))
-                throw new JsonException("服务响应 ID 不匹配");
-            if (!response.Ok)
-                throw new InvalidOperationException(response.Error ?? "Utochpad 服务返回未知错误");
-            if (typeof(T) == typeof(object))
-                return (T)(object)new object();
-            if (response.Result is not { ValueKind: not JsonValueKind.Null } result)
-                throw new JsonException("服务响应缺少结果");
-
-            return result.Deserialize<T>(JsonOptions)
-                ?? throw new JsonException("无法读取服务响应数据");
+            using var rpc = JsonRpc.Attach(pipe);
+            var proxy = rpc.Attach<IUiRpc>();
+            return await call(proxy, timeoutCts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (
+            timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException("请求超时");
+        }
+        catch (RemoteInvocationException ex)
+        {
+            throw new InvalidOperationException(ex.Message, ex);
         }
         catch (TimeoutException)
         {
@@ -136,41 +128,22 @@ public sealed class UiPipeClient
         {
             throw new IOException("没有权限连接 Utochpad 服务", ex);
         }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new IOException(ex.Message, ex);
+        }
     }
 
-    private sealed record PipeRequest(
-        [property: JsonPropertyName("id")] string Id,
-        [property: JsonPropertyName("method")] string Method,
-        [property: JsonPropertyName("params")] object? Params);
-
-    private sealed class PipeResponse
-    {
-        public string Id { get; set; } = "";
-        public bool Ok { get; set; }
-        public JsonElement? Result { get; set; }
-        public string? Error { get; set; }
-    }
-
-    public sealed class UiStatus
-    {
-        public string Version { get; set; } = "";
-        public bool Paired { get; set; }
-        public int PairVersion { get; set; }
-        public bool PhoneConnected { get; set; }
-        public bool PhoneHasPassword { get; set; }
-        public bool ViiperRunning { get; set; }
-        public string? PendingUnlockUser { get; set; }
-        public int Port { get; set; }
-        public string[] Hosts { get; set; } = [];
-        public string DataDirectory { get; set; } = "";
-        public string LogDirectory { get; set; } = "";
-    }
-
-    public sealed class PairInfo
-    {
-        public string QrJson { get; set; } = "";
-        public string ManualCode { get; set; } = "";
-        public DateTimeOffset ExpiresAt { get; set; }
-        public int PairVersion { get; set; }
-    }
+    private static Task InvokeAsync(
+        Func<IUiRpc, CancellationToken, Task> call,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default) =>
+        InvokeAsync<object?>(
+            async (rpc, token) =>
+            {
+                await call(rpc, token).ConfigureAwait(false);
+                return null;
+            },
+            timeout,
+            cancellationToken);
 }

@@ -6,12 +6,14 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.secretqsan.utochpad.net.Crypto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 sealed interface VaultResult {
     data class Success(val value: String = "") : VaultResult
@@ -23,23 +25,19 @@ sealed interface VaultResult {
  * Stores the Windows password under two layers: the password is encrypted with
  * a random PDK, and the PDK is wrapped by a biometric, auth-per-use Keystore key.
  */
+private class BiometricAuthenticationException(message: String) : Exception(message)
+
 class PasswordVault(private val storage: Storage) {
     @Volatile
     private var activePrompt: BiometricPrompt? = null
 
     suspend fun storePassword(activity: FragmentActivity, password: String): VaultResult =
         withContext(Dispatchers.Main) {
-            val availability = BiometricManager.from(activity)
-                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            if (availability != BiometricManager.BIOMETRIC_SUCCESS) {
-                return@withContext VaultResult.Failure(availabilityMessage(availability))
-            }
+            availabilityError(activity)?.let { return@withContext VaultResult.Failure(it) }
 
+            var pdk = ByteArray(0)
             try {
                 val existing = storage.loadWrappedPdk()
-                var pdk = ByteArray(0)
-                var needsNewPdk = false
-
                 if (existing != null) {
                     try {
                         val (cipher, ciphertext) = decryptCipher(existing)
@@ -51,18 +49,16 @@ class PasswordVault(private val storage: Storage) {
                         ) ?: return@withContext VaultResult.Cancelled
 
                         pdk = authenticated.doFinal(ciphertext)
+                    } catch (ex: CancellationException) {
+                        throw ex
+                    } catch (ex: BiometricAuthenticationException) {
+                        throw ex
                     } catch (_: Exception) {
-                        // The wrapping key is gone or was invalidated (fingerprint
-                        // changes, backup restore). Replace it instead of trapping
-                        // the user in a state where no password can be saved.
                         storage.clearPassword()
-                        needsNewPdk = true
                     }
-                } else {
-                    needsNewPdk = true
                 }
 
-                if (needsNewPdk) {
+                if (pdk.isEmpty()) {
                     pdk = Crypto.randomBytes(32)
                     val cipher = encryptCipher()
                     val authenticated = authenticate(
@@ -79,32 +75,31 @@ class PasswordVault(private val storage: Storage) {
                 val iv = Crypto.randomBytes(Crypto.NONCE_SIZE)
                 val blob = iv + Crypto.aeadSeal(pdk, iv, password.toByteArray(Charsets.UTF_8))
                 storage.savePasswordBlob(blob)
-                pdk.fill(0)
-
                 VaultResult.Success()
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (_: KeyPermanentlyInvalidatedException) {
                 storage.clearPassword()
                 VaultResult.Failure("指纹已变更，请在电脑上重新发送 Windows 密码")
             } catch (ex: Exception) {
                 VaultResult.Failure(ex.message ?: "保存密码失败")
+            } finally {
+                pdk.fill(0)
             }
         }
 
     suspend fun decryptPassword(activity: FragmentActivity): VaultResult =
         withContext(Dispatchers.Main) {
-            val wrapped = storage.loadWrappedPdk()
-            val blob = storage.loadPasswordBlob()
-            if (wrapped == null || blob == null) {
-                return@withContext VaultResult.Failure("手机尚未保存 Windows 密码")
-            }
+            availabilityError(activity)?.let { return@withContext VaultResult.Failure(it) }
 
-            val availability = BiometricManager.from(activity)
-                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            if (availability != BiometricManager.BIOMETRIC_SUCCESS) {
-                return@withContext VaultResult.Failure(availabilityMessage(availability))
-            }
-
+            var pdk = ByteArray(0)
             try {
+                val wrapped = storage.loadWrappedPdk()
+                val blob = storage.loadPasswordBlob()
+                if (wrapped == null || blob == null) {
+                    return@withContext VaultResult.Failure("手机尚未保存 Windows 密码")
+                }
+
                 val (cipher, ciphertext) = decryptCipher(wrapped)
                 val authenticated = authenticate(
                     activity,
@@ -113,21 +108,23 @@ class PasswordVault(private val storage: Storage) {
                     "验证指纹以把 Windows 密码发送到电脑",
                 ) ?: return@withContext VaultResult.Cancelled
 
-                val pdk = authenticated.doFinal(ciphertext)
+                pdk = authenticated.doFinal(ciphertext)
                 val iv = blob.copyOfRange(0, Crypto.NONCE_SIZE)
                 val password = Crypto.aeadOpen(
                     pdk,
                     iv,
                     blob.copyOfRange(Crypto.NONCE_SIZE, blob.size),
                 )
-                pdk.fill(0)
-
                 VaultResult.Success(String(password, Charsets.UTF_8))
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (_: KeyPermanentlyInvalidatedException) {
                 storage.clearPassword()
                 VaultResult.Failure("指纹已变更，请在电脑上重新发送 Windows 密码")
-            } catch (_: Exception) {
-                VaultResult.Failure("无法解密密码，请在电脑上重新发送")
+            } catch (ex: Exception) {
+                VaultResult.Failure(ex.message ?: "无法解密密码，请在电脑上重新发送")
+            } finally {
+                pdk.fill(0)
             }
         }
 
@@ -143,7 +140,6 @@ class PasswordVault(private val storage: Storage) {
     }
 
     private fun decryptCipher(wrapped: ByteArray): Pair<Cipher, ByteArray> {
-        require(wrapped.size > Crypto.NONCE_SIZE) { "保存的密钥数据无效" }
         val iv = wrapped.copyOfRange(0, Crypto.NONCE_SIZE)
         val ciphertext = wrapped.copyOfRange(Crypto.NONCE_SIZE, wrapped.size)
 
@@ -173,13 +169,23 @@ class PasswordVault(private val storage: Storage) {
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 activePrompt = null
-                if (continuation.isActive) {
-                    continuation.resume(null)
+                if (!continuation.isActive) return
+
+                when (errorCode) {
+                    BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                    BiometricPrompt.ERROR_USER_CANCELED,
+                    BiometricPrompt.ERROR_CANCELED,
+                    -> continuation.resume(null)
+
+                    else -> continuation.resumeWithException(
+                        BiometricAuthenticationException(
+                            errString.toString().ifBlank { "指纹验证失败" },
+                        ),
+                    )
                 }
             }
 
             override fun onAuthenticationFailed() {
-                // Wrong finger: keep the prompt open.
             }
         }
 
@@ -200,6 +206,16 @@ class PasswordVault(private val storage: Storage) {
         }
 
         prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    }
+
+    private fun availabilityError(activity: FragmentActivity): String? {
+        val availability = BiometricManager.from(activity)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        return if (availability == BiometricManager.BIOMETRIC_SUCCESS) {
+            null
+        } else {
+            availabilityMessage(availability)
+        }
     }
 
     private fun availabilityMessage(code: Int): String = when (code) {

@@ -280,7 +280,7 @@ func (t *Touchpad) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex, 
 		case reportTypeInput:
 			// Windows may probe the current input report; answer with the last
 			// frame so the reply is well formed.
-			return t.repeatLastState()[:minInt(int(wLength), reportSize)], true
+			return t.repeatLastState()[:min(int(wLength), reportSize)], true
 		}
 	case bmRequestType&0x80 == 0 && bRequest == hidSetReport:
 		if reportType == reportTypeFeature {
@@ -355,11 +355,4 @@ func truncate(b []byte, wLength uint16) []byte {
 		return b
 	}
 	return b[:wLength]
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

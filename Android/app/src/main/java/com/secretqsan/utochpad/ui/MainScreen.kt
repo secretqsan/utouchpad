@@ -1,7 +1,6 @@
 package com.secretqsan.utochpad.ui
 
 import android.app.Activity
-import android.content.Intent
 import android.view.WindowManager
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,53 +14,42 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.secretqsan.utochpad.AppUiState
-import com.secretqsan.utochpad.R
-import com.secretqsan.utochpad.SettingsActivity
 import com.secretqsan.utochpad.UtochpadController
 import com.secretqsan.utochpad.net.ConnState
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 fun MainScreen(controller: UtochpadController, state: AppUiState) {
     val connected = state.connection is ConnState.Connected
-    val context = LocalContext.current
 
     KeepScreenOn(connected)
 
     Box(modifier = Modifier.fillMaxSize()) {
         when {
-            // Connecting and preparing the devices share one screen; only the
-            // status line differs.
             !connected -> StatusScreen(
                 status = (state.connection as? ConnState.Disconnected)?.reason
                     ?: "正在连接电脑…",
                 retry = if (state.connection is ConnState.Connecting) null else controller::retry,
             )
 
-            state.modeError != null -> ModeErrorScreen(state.modeError, controller)
-            state.modeBusy || !state.modeReady ->
+            state.inputError != null -> InputErrorScreen(state.inputError, controller)
+            state.inputBusy || !state.inputReady ->
                 StatusScreen(status = "正在准备触控板与 Radial…")
 
             else -> TouchpadScreen(
@@ -71,32 +59,15 @@ fun MainScreen(controller: UtochpadController, state: AppUiState) {
             )
         }
 
-        // Settings stays reachable even while the app waits for the PC, so the
-        // pairing can always be cleared.
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding(),
             contentAlignment = Alignment.TopEnd,
         ) {
-            IconButton(
-                onClick = {
-                    context.startActivity(Intent(context, SettingsActivity::class.java))
-                },
-                modifier = Modifier.padding(end = 12.dp, top = 10.dp),
-                backgroundColor = MiuixTheme.colorScheme.surfaceVariant,
-                cornerRadius = 22.dp,
-            ) {
-                Icon(
-                    imageVector = MiuixIcons.Settings,
-                    contentDescription = stringResource(R.string.settings_title),
-                    modifier = Modifier.size(22.dp),
-                )
-            }
+            SettingsIconButton(modifier = Modifier.padding(end = 12.dp, top = 10.dp))
         }
 
-        // One overlay column: the banner and the fingerprint pill stack in
-        // order however tall the banner turns out to be.
         if (state.notice != null || state.authBusy) {
             Box(
                 modifier = Modifier
@@ -124,14 +95,8 @@ fun MainScreen(controller: UtochpadController, state: AppUiState) {
     }
 }
 
-/**
- * One status screen for both wait states: reaching the PC and preparing the
- * input devices. [retry] is only passed once an attempt has failed.
- */
 @Composable
 private fun StatusScreen(status: String, retry: (() -> Unit)? = null) {
-    // Bars are hidden app-wide; their insets must not shift the centred status
-    // text when the window controls settle.
     Scaffold(contentWindowInsets = WindowInsets(0, 0, 0, 0)) { padding ->
         Column(
             modifier = Modifier
@@ -167,7 +132,6 @@ private fun StatusScreen(status: String, retry: (() -> Unit)? = null) {
                 maxLines = 2,
             )
 
-            // Only after a failed attempt: a retry button while loading is dead weight.
             if (retry != null) {
                 Spacer(Modifier.height(20.dp))
                 Button(
@@ -185,7 +149,7 @@ private fun StatusScreen(status: String, retry: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun ModeErrorScreen(message: String, controller: UtochpadController) {
+private fun InputErrorScreen(message: String, controller: UtochpadController) {
     Scaffold(contentWindowInsets = WindowInsets(0, 0, 0, 0)) { padding ->
         Column(
             modifier = Modifier
@@ -212,7 +176,7 @@ private fun ModeErrorScreen(message: String, controller: UtochpadController) {
             )
             Spacer(Modifier.height(20.dp))
             Button(
-                onClick = controller::retryMode,
+                onClick = controller::retryInput,
                 colors = ButtonDefaults.buttonColors(
                     color = MiuixTheme.colorScheme.primary,
                     contentColor = MiuixTheme.colorScheme.onPrimary,
@@ -228,10 +192,9 @@ private fun ModeErrorScreen(message: String, controller: UtochpadController) {
 private fun NoticeBanner(
     message: String,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         insideMargin = PaddingValues(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -253,9 +216,8 @@ private fun NoticeBanner(
 }
 
 @Composable
-private fun AuthBusyPill(modifier: Modifier = Modifier) {
+private fun AuthBusyPill() {
     Card(
-        modifier = modifier,
         insideMargin = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

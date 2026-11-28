@@ -8,10 +8,6 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 
-/**
- * Owns the controller for the process, so a screen change never tears down the
- * connection or the virtual devices.
- */
 class UtochpadApplication : Application() {
     lateinit var controller: UtochpadController
         private set
@@ -33,9 +29,6 @@ class UtochpadApplication : Application() {
             },
         )
 
-        // Biometric prompts need a FragmentActivity. Track whichever one is
-        // currently resumed; the unlock request can arrive while either the
-        // touchpad or the settings activity is showing.
         registerActivityLifecycleCallbacks(
             object : ActivityLifecycleCallbacks {
                 override fun onActivityResumed(activity: Activity) {

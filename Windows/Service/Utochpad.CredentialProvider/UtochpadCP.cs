@@ -3,7 +3,6 @@
 using Lithnet.CredentialProvider;
 using Serilog;
 using System.Drawing;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
@@ -14,10 +13,15 @@ using System.Text;
 [Guid("FDF19A17-3800-34D6-B49A-CAE0D53ACA8F")]
 public class UtochpadCP : CredentialProviderBase
 {
+    private static readonly Bitmap LogonLogo =
+        LoadTileIcon("Utochpad.CredentialProvider.Resources.TileIconWhite.png");
+
+    private static readonly Bitmap UnlockLogo =
+        LoadTileIcon("Utochpad.CredentialProvider.Resources.TileIconBlack.png");
+
     public UtochpadCP()
     {
         CpLogging.EnsureInitialized();
-        Log.Information("UtochpadCP initialized");
     }
 
     public override bool IsUsageScenarioSupported(UsageScenario cpus, CredUIWinFlags dwFlags)
@@ -35,13 +39,7 @@ public class UtochpadCP : CredentialProviderBase
 
     public override IEnumerable<ControlBase> GetControls(UsageScenario cpus)
     {
-        var imagePath = "Utochpad.CredentialProvider.Resources.TileIconBlack.png";
-        if (cpus == UsageScenario.Logon)
-            imagePath = "Utochpad.CredentialProvider.Resources.TileIconWhite.png";
-
-        var image = new Bitmap(
-            Assembly.GetExecutingAssembly().GetManifestResourceStream(imagePath)
-            ?? throw new Exception($"Failed to load embedded resource: {imagePath}"));
+        var image = cpus == UsageScenario.Logon ? LogonLogo : UnlockLogo;
 
         yield return new CredentialProviderLogoControl(
             "ImageCredentialProvider", "Credential provider logo", image);
@@ -57,6 +55,13 @@ public class UtochpadCP : CredentialProviderBase
     public override CredentialTile CreateGenericTile() => new UtochpadTile(this);
 
     public override CredentialTile2 CreateUserTile(CredentialProviderUser user) => new UtochpadTile(this, user);
+
+    private static Bitmap LoadTileIcon(string resourceName)
+    {
+        using var stream = typeof(UtochpadCP).Assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Missing embedded resource: {resourceName}");
+        return new Bitmap(stream);
+    }
 }
 
 public class UtochpadTile : CredentialTile3
@@ -73,16 +78,7 @@ public class UtochpadTile : CredentialTile3
     {
     }
 
-    /// <summary>
-    /// The tile has no text field or submit button, so selecting it is the whole
-    /// user action and the credential must be serialized immediately.
-    /// </summary>
     protected override bool OnSelectedShouldAutoLogon() => true;
-
-    protected override void OnSelected()
-    {
-        Log.Information("Utochpad tile selected; requesting phone verification");
-    }
 
     protected override CredentialResponseBase GetCredentials()
     {
@@ -91,15 +87,11 @@ public class UtochpadTile : CredentialTile3
         var qualifiedName = this.User?.QualifiedUserName;
         SplitUserName(qualifiedName, out var domain, out var username);
 
-        Log.Information("Requesting phone unlock for {Domain}\\{User}", domain, username);
-
         var response = CpIpcClient.RequestUnlock(username, domain, UnlockTimeoutSeconds);
 
         if (!response.Ok || string.IsNullOrEmpty(response.PasswordB64))
         {
             var message = response.Error ?? "手机验证失败";
-            Log.Information("Phone unlock failed: {Message}", message);
-
             return Failed(domain, username, message);
         }
 
@@ -117,8 +109,6 @@ public class UtochpadTile : CredentialTile3
             Log.Error(ex, "Failed to decode the password returned by the service");
             return Failed(domain, username, "无法读取手机返回的密码，请重试。");
         }
-
-        Log.Information("Phone unlock succeeded for {Domain}\\{User}", domain, username);
 
         return new CredentialResponseSecure
         {
@@ -205,7 +195,7 @@ internal static class CpLogging
         {
             Directory.CreateDirectory(directory);
             return new LoggerConfiguration()
-                .MinimumLevel.Information()
+                .MinimumLevel.Warning()
                 .WriteTo.File(
                     Path.Combine(directory, "cp-.log"),
                     rollingInterval: RollingInterval.Day,

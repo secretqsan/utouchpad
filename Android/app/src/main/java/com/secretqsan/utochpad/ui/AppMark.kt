@@ -15,16 +15,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-/**
- * Brand mark, with proportions taken from brand/utochpad-logo.svg. It keeps the
- * brand's warm material in dark appearance too, like a printed logo.
- */
 @Composable
-internal fun AppMark(modifier: Modifier = Modifier, width: Dp = 80.dp) {
-    val tile = RoundedCornerShape(width * 0.2227f) // 114 / 512
+internal fun AppMark() {
+    val width = 80.dp
+    val tile = RoundedCornerShape(width * 0.2227f)
     val star = Color(0xFFB58A57)
     val faceTop = Color(0xFFFCF5E9)
     val faceMid = Color(0xFFF5E9D6)
@@ -32,7 +28,7 @@ internal fun AppMark(modifier: Modifier = Modifier, width: Dp = 80.dp) {
     val rim = Color(0xFFFFFEF9)
 
     Box(
-        modifier = modifier
+        modifier = Modifier
             .size(width)
             .background(Color.White, tile),
     ) {
@@ -56,7 +52,6 @@ internal fun AppMark(modifier: Modifier = Modifier, width: Dp = 80.dp) {
                 }
             }
 
-            // Pad face, lit from the upper left.
             drawRoundRect(
                 brush = Brush.linearGradient(
                     colorStops = arrayOf(
@@ -72,9 +67,7 @@ internal fun AppMark(modifier: Modifier = Modifier, width: Dp = 80.dp) {
                 cornerRadius = CornerRadius(padRadius, padRadius),
             )
 
-            // Rim light: the upper-left edge catches the light, the far edge
-            // fades away.
-            val rimInset = w * 0.0039f // 2 / 512
+            val rimInset = w * 0.0039f
             drawRoundRect(
                 brush = Brush.linearGradient(
                     colorStops = arrayOf(
@@ -88,22 +81,19 @@ internal fun AppMark(modifier: Modifier = Modifier, width: Dp = 80.dp) {
                 topLeft = Offset(padLeft + rimInset, padTop + rimInset),
                 size = Size(padWidth - rimInset * 2, padHeight - rimInset * 2),
                 cornerRadius = CornerRadius(padRadius - rimInset, padRadius - rimInset),
-                style = Stroke(width = w * 0.0059f), // 3 / 512
+                style = Stroke(width = w * 0.0059f),
             )
 
-            // Star: its top tip clears the pad edge and rests on the white tile.
             drawPath(
                 path = fourPointStar(w * 0.6983f, w * 0.3718f, w * 0.1152f),
                 color = star,
             )
 
-            // Guide line at the bottom centre, half the thickness of the
-            // first low-resolution pass so it matches the star's arms.
-            val lineWidth = w * 0.0234f // 12 / 512
-            val lineHeight = w * 0.1250f // 64 / 512
+            val lineWidth = w * 0.0234f
+            val lineHeight = w * 0.1250f
             drawRoundRect(
                 color = star,
-                topLeft = Offset((w - lineWidth) / 2f, w * 0.5293f), // 271 / 512
+                topLeft = Offset((w - lineWidth) / 2f, w * 0.5293f),
                 size = Size(lineWidth, lineHeight),
                 cornerRadius = CornerRadius(lineWidth / 2f),
             )

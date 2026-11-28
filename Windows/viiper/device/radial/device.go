@@ -45,15 +45,20 @@ func New(o *device.CreateOptions) (*Radial, error) {
 
 // UpdateInputState pushes a new state. It never blocks.
 //
-// A state still waiting for the host is merged by adding dial deltas: dropping
-// it would silently lose rotation.
+// Dial deltas merge only while the button state is unchanged and their sum fits
+// one report. Button edges and excess rotation remain separate queued reports.
 func (r *Radial) UpdateInputState(state InputState) {
 	r.queueMu.Lock()
+	merged := false
 	if n := len(r.pending); n > 0 {
 		last := &r.pending[n-1]
-		last.Dial = clampDial(int(last.Dial) + int(state.Dial))
-		last.Buttons = state.Buttons
-	} else {
+		combined := int(last.Dial) + int(state.Dial)
+		if last.Buttons == state.Buttons && combined >= int(DialMin) && combined <= int(DialMax) {
+			last.Dial = int16(combined)
+			merged = true
+		}
+	}
+	if !merged {
 		r.pending = append(r.pending, state)
 	}
 	r.queueMu.Unlock()
@@ -62,16 +67,6 @@ func (r *Radial) UpdateInputState(state InputState) {
 	case r.notify <- struct{}{}:
 	default:
 	}
-}
-
-func clampDial(value int) int16 {
-	if value > int(DialMax) {
-		return DialMax
-	}
-	if value < int(DialMin) {
-		return DialMin
-	}
-	return int16(value)
 }
 
 // popPending removes and returns the oldest undelivered state.

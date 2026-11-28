@@ -1,11 +1,11 @@
 package com.secretqsan.utochpad.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import androidx.core.content.edit
 import com.secretqsan.utochpad.net.Crypto
 import com.secretqsan.utochpad.net.PairingData
-import org.json.JSONArray
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -26,24 +26,28 @@ class Storage(context: Context) {
     val deviceName: String
         get() = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
-    fun isPaired(): Boolean = prefs.getBoolean(KEY_PAIRED, false)
+    fun isPaired(): Boolean =
+        prefs.contains(KEY_DEVICE_TOKEN) && prefs.contains(KEY_SERVER_CERT)
 
     fun loadPairing(): PairingData? {
         if (!isPaired()) return null
 
         return try {
-            val hosts = prefs.getString(KEY_HOSTS, null) ?: return null
-            val hostArray = JSONArray(hosts)
-            val hostList = buildList {
-                for (index in 0 until hostArray.length()) add(hostArray.getString(index))
-            }
-            if (hostList.isEmpty()) return null
+            val host = prefs.getString(KEY_HOST, null) ?: return null
+            val deviceToken = String(
+                decrypt(prefs.getString(KEY_DEVICE_TOKEN, null) ?: return null),
+                Charsets.UTF_8,
+            )
+            val certSha256 = Crypto.unb64(
+                prefs.getString(KEY_SERVER_CERT, null) ?: return null,
+            )
 
             PairingData(
-                hosts = hostList,
+                host = host,
                 port = prefs.getInt(KEY_PORT, 0),
-                deviceId = prefs.getString(KEY_DEVICE_ID, null) ?: return null,
-                pairKey = decrypt(prefs.getString(KEY_PAIR_KEY, null) ?: return null),
+                deviceId = deviceId,
+                deviceToken = deviceToken,
+                serverCertSha256 = certSha256,
                 serviceName = prefs.getString(KEY_SERVICE_NAME, "Windows PC") ?: "Windows PC",
             )
         } catch (_: Exception) {
@@ -53,15 +57,16 @@ class Storage(context: Context) {
 
     fun savePairing(data: PairingData) {
         prefs.edit {
-            putBoolean(KEY_PAIRED, true)
-            putString(KEY_HOSTS, JSONArray(data.hosts).toString())
+            putString(KEY_HOST, data.host)
             putInt(KEY_PORT, data.port)
             putString(KEY_DEVICE_ID, data.deviceId)
-            putString(KEY_PAIR_KEY, encrypt(data.pairKey))
+            putString(
+                KEY_DEVICE_TOKEN,
+                encrypt(data.deviceToken.toByteArray(Charsets.UTF_8)),
+            )
+            putString(KEY_SERVER_CERT, Crypto.b64(data.serverCertSha256))
             putString(KEY_SERVICE_NAME, data.serviceName)
-            // The phone's private key is only needed while pairing. Remove a
-            // copy left behind by older versions instead of keeping it.
-            remove(KEY_PHONE_PRIVATE)
+            removeLegacyPairingKeys()
         }
     }
 
@@ -74,11 +79,11 @@ class Storage(context: Context) {
 
     fun clearPairing() {
         prefs.edit {
-            remove(KEY_PAIRED)
-            remove(KEY_HOSTS)
+            removeLegacyPairingKeys()
+            remove(KEY_HOST)
             remove(KEY_PORT)
-            remove(KEY_PAIR_KEY)
-            remove(KEY_PHONE_PRIVATE)
+            remove(KEY_DEVICE_TOKEN)
+            remove(KEY_SERVER_CERT)
             remove(KEY_SERVICE_NAME)
         }
     }
@@ -129,15 +134,25 @@ class Storage(context: Context) {
         return cipher.doFinal(ciphertext)
     }
 
+    private fun SharedPreferences.Editor.removeLegacyPairingKeys() {
+        remove(KEY_PAIRED)
+        remove(KEY_PAIR_KEY)
+        remove(KEY_HOSTS)
+        remove(KEY_PHONE_PRIVATE)
+    }
+
     companion object {
         private const val PREFS = "utochpad"
         private const val KEY_PAIRED = "paired"
+        private const val KEY_PAIR_KEY = "pair_key"
         private const val KEY_HOSTS = "hosts"
+        private const val KEY_PHONE_PRIVATE = "phone_private"
+
+        private const val KEY_HOST = "host"
         private const val KEY_PORT = "port"
         private const val KEY_DEVICE_ID = "device_id"
-        // Legacy key written by older versions; never read, removed on save.
-        private const val KEY_PHONE_PRIVATE = "phone_private"
-        private const val KEY_PAIR_KEY = "pair_key"
+        private const val KEY_DEVICE_TOKEN = "device_token"
+        private const val KEY_SERVER_CERT = "server_cert_sha256"
         private const val KEY_SERVICE_NAME = "service_name"
         private const val KEY_WRAPPED_PDK = "wrapped_pdk"
         private const val KEY_PASSWORD_BLOB = "password_blob"

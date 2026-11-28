@@ -8,7 +8,6 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>Utochpad.Service</AssemblyName>
     <RootNamespace>Utochpad.Service</RootNamespace>
-    <Version>2.0.0</Version>
     <PublishTrimmed>false</PublishTrimmed>
     <PublishSingleFile>false</PublishSingleFile>
     <InvariantGlobalization>false</InvariantGlobalization>
@@ -18,8 +17,12 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
     <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
-    <PackageReference Include="System.IO.FileSystem.AccessControl" Version="5.0.0" />
+    <PackageReference Include="StreamJsonRpc" Version="2.26.150" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Shared\Utochpad.Contracts\Utochpad.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

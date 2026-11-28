@@ -17,24 +17,25 @@ import com.secretqsan.utochpad.net.PairingData
 import com.secretqsan.utochpad.net.Protocol
 import com.secretqsan.utochpad.net.WsClient
 import com.secretqsan.utochpad.net.WsListener
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 
 data class AppUiState(
     val paired: Boolean = false,
     val serviceName: String = "Windows PC",
     val connection: ConnState = ConnState.Disconnected("未连接"),
-    val modeReady: Boolean = false,
-    val modeBusy: Boolean = false,
-    val modeError: String? = null,
+    val inputReady: Boolean = false,
+    val inputBusy: Boolean = false,
+    val inputError: String? = null,
     val passwordSet: Boolean = false,
     val authBusy: Boolean = false,
     val notice: String? = null,
@@ -46,12 +47,8 @@ class UtochpadController(app: Application) {
     private val storage = Storage(app)
     private val vault = PasswordVault(storage)
 
-    // The only part of the controller that needs an Activity.
     private var currentActivity: FragmentActivity? = null
 
-    // Android's Wi-Fi power save buffers touch frames between DTIM intervals,
-    // which shows up as occasional lag. A low-latency lock keeps the radio awake
-    // while the app is in front.
     @Suppress("DEPRECATION")
     private val wifiLock: WifiManager.WifiLock? = run {
         val wifi = app.applicationContext.getSystemService(WifiManager::class.java)
@@ -85,6 +82,7 @@ class UtochpadController(app: Application) {
     private var active = false
     private var fatal = false
     private var pendingUnlockId: String? = null
+    private var authJob: Job? = null
 
     private fun setWifiLowLatency(enabled: Boolean) {
         val lock = wifiLock ?: return
@@ -97,7 +95,6 @@ class UtochpadController(app: Application) {
                 wifiLockHeld = false
             }
         } catch (_: RuntimeException) {
-            // Some vendors reject low-latency locks; the connection still works.
         }
     }
 
@@ -107,6 +104,12 @@ class UtochpadController(app: Application) {
 
     fun detachActivity(activity: FragmentActivity) {
         if (currentActivity === activity) currentActivity = null
+    }
+
+    private fun cancelAuthentication() {
+        authJob?.cancel()
+        authJob = null
+        vault.cancelActivePrompt()
     }
 
     fun onStart() {
@@ -123,7 +126,7 @@ class UtochpadController(app: Application) {
         setWifiLowLatency(false)
         connectJob?.cancel()
         connectJob = null
-        vault.cancelActivePrompt()
+        cancelAuthentication()
 
         // Detach first so no further frames are queued. The close flushes the
         // send queue before the socket goes away, so a queued denial still
@@ -139,8 +142,8 @@ class UtochpadController(app: Application) {
         update {
             it.copy(
                 connection = ConnState.Disconnected("已暂停"),
-                modeReady = false,
-                modeBusy = false,
+                inputReady = false,
+                inputBusy = false,
                 authBusy = false,
             )
         }
@@ -149,32 +152,28 @@ class UtochpadController(app: Application) {
     suspend fun pairWithCode(raw: String): Result<Unit> {
         return try {
             val payload = PairQrPayload.parse(raw)
-            val keyPair = Crypto.generateKeyPair()
-            val shared = Crypto.deriveSharedSecret(keyPair.private, payload.servicePublicKey)
-            val pairKey = Crypto.derivePairKey(shared)
+            val deviceId = storage.deviceId
             val deviceName = storage.deviceName
 
-            val result = PairClient.pair(
+            val deviceToken = PairClient.pair(
                 payload = payload,
-                phonePublicKey = Crypto.publicSpki(keyPair),
-                pairKey = pairKey,
-                deviceId = storage.deviceId,
+                deviceId = deviceId,
                 deviceName = deviceName,
+            ).getOrThrow()
+
+            completePairing(
+                PairingData(
+                    host = payload.host,
+                    port = payload.port,
+                    deviceId = deviceId,
+                    deviceToken = deviceToken,
+                    serverCertSha256 = Crypto.unb64(payload.certSha256),
+                    serviceName = payload.name,
+                ),
             )
-
-            result.onSuccess {
-                completePairing(
-                    PairingData(
-                        hosts = payload.hosts,
-                        port = payload.port,
-                        deviceId = storage.deviceId,
-                        pairKey = pairKey,
-                        serviceName = payload.name,
-                    ),
-                )
-            }
-
-            result
+            Result.success(Unit)
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             Result.failure(ex)
         }
@@ -199,16 +198,12 @@ class UtochpadController(app: Application) {
         if (active) startConnecting()
     }
 
-    /**
-     * Forgets the PC. The app then shows the pairing screen again, which is the
-     * only way to pair: there is no separate "pair again" path.
-     */
     fun unpair() {
         connectJob?.cancel()
         connectJob = null
         client?.close("unpaired")
         client = null
-        vault.cancelActivePrompt()
+        cancelAuthentication()
         storage.clearPairing()
         storage.clearPassword()
         fatal = false
@@ -218,9 +213,9 @@ class UtochpadController(app: Application) {
                 serviceName = "Windows PC",
                 passwordSet = false,
                 connection = ConnState.Disconnected("未配对"),
-                modeReady = false,
-                modeBusy = false,
-                modeError = null,
+                inputReady = false,
+                inputBusy = false,
+                inputError = null,
                 authBusy = false,
                 notice = null,
             )
@@ -233,24 +228,22 @@ class UtochpadController(app: Application) {
     }
 
     fun sendTouchFrame(contacts: List<Contact>) {
-        if (_state.value.modeReady) {
-            // No physical pad buttons: taps and gestures are interpreted by
-            // Windows from the contacts themselves.
-            client?.sendPtpFrame(Protocol.buildPtpFrame(contacts, 0))
+        if (_state.value.inputReady) {
+            client?.sendPtpFrame(Protocol.buildPtpFrame(contacts))
         }
     }
 
     fun sendRadialFrame(frame: ByteArray) {
-        if (_state.value.modeReady) {
+        if (_state.value.inputReady) {
             client?.sendRadialFrame(frame)
         }
     }
 
-    fun retryMode() {
+    fun retryInput() {
         val current = client
         if (current != null && current.isReady) {
-            update { it.copy(modeBusy = true, modeReady = false, modeError = null) }
-            current.sendEnterMode(Protocol.MODE_INPUT)
+            update { it.copy(inputBusy = true, inputReady = false, inputError = null) }
+            current.sendStartInput()
         }
     }
 
@@ -258,10 +251,21 @@ class UtochpadController(app: Application) {
         update { it.copy(notice = null) }
     }
 
-    // One attempt only: if it fails or the link drops, the app stays
-    // disconnected until the user taps retry.
     private fun startConnecting() {
         connectJob?.cancel()
+        val previous = client
+        client = null
+        previous?.close("reconnect")
+        cancelAuthentication()
+        pendingUnlockId = null
+        update {
+            it.copy(
+                inputReady = false,
+                inputBusy = false,
+                authBusy = false,
+            )
+        }
+
         connectJob = scope.launch {
             val pairing = storage.loadPairing()
             if (pairing == null) {
@@ -271,103 +275,110 @@ class UtochpadController(app: Application) {
 
             update { it.copy(connection = ConnState.Connecting, serviceName = pairing.serviceName) }
 
-            val connectedClient = tryHosts(pairing)
+            val connectedClient = connectTo(pairing)
             if (connectedClient == null) {
                 if (!active) return@launch
                 update {
                     it.copy(
                         connection = ConnState.Disconnected("无法连接电脑"),
-                        modeReady = false,
-                        modeBusy = false,
+                        inputReady = false,
+                        inputBusy = false,
                     )
                 }
                 return@launch
             }
 
-            client = connectedClient
-            update { it.copy(connection = ConnState.Connected) }
-            enterCurrentMode(connectedClient)
+            try {
+                if (!active) return@launch
 
-            while (active && connectedClient.isReady) {
-                delay(500)
-            }
+                update { it.copy(connection = ConnState.Connected) }
+                startInput(connectedClient)
 
-            connectedClient.close("disconnected")
-            if (client === connectedClient) client = null
-            update {
-                it.copy(
-                    modeReady = false,
-                    modeBusy = false,
-                    connection = ConnState.Disconnected("连接已断开"),
-                )
+                connectedClient.awaitClosed()
+                if (!active || client !== connectedClient) return@launch
+
+                update {
+                    it.copy(
+                        inputReady = false,
+                        inputBusy = false,
+                        authBusy = false,
+                        connection = ConnState.Disconnected("连接已断开"),
+                    )
+                }
+            } finally {
+                connectedClient.close("connection ended")
+                if (client === connectedClient) {
+                    cancelAuthentication()
+                    pendingUnlockId = null
+                    client = null
+                }
             }
         }
     }
 
-    private suspend fun tryHosts(pairing: PairingData): WsClient? {
-        for (host in pairing.hosts) {
-            if (!active) return null
+    private suspend fun connectTo(pairing: PairingData): WsClient? {
+        if (!active) return null
 
-            val candidate = WsClient(
-                pairing = pairing,
-                host = host,
-                passwordSet = { storage.hasPassword() },
-                listener = listener,
-            )
-            client = candidate
+        val candidate = WsClient(
+            pairing = pairing,
+            passwordSet = { storage.hasPassword() },
+            listener = listener,
+        )
+        client = candidate
+
+        return try {
             candidate.connect()
 
             val result = withTimeoutOrNull(8000) { candidate.awaitReady() }
             if (result?.isSuccess == true && candidate.isReady) {
-                return candidate
+                candidate
+            } else {
+                candidate.close("connect failed")
+                null
             }
-
-            candidate.close("connect failed")
-            if (client === candidate) client = null
+        } catch (ex: CancellationException) {
+            candidate.close("connect cancelled")
+            throw ex
+        } finally {
+            if (client === candidate && !candidate.isReady) client = null
         }
-
-        return null
     }
 
-    private fun enterCurrentMode(ws: WsClient) {
-        update { it.copy(modeBusy = true, modeReady = false, modeError = null) }
-        ws.sendEnterMode(Protocol.MODE_INPUT)
+    private fun startInput(ws: WsClient) {
+        update { it.copy(inputBusy = true, inputReady = false, inputError = null) }
+        ws.sendStartInput()
     }
 
     private val listener = object : WsListener {
-        override fun onState(state: ConnState) {
+        override fun onState(source: WsClient, state: ConnState) {
             scope.launch {
-                update { it.copy(connection = state) }
+                if (client === source) {
+                    update { it.copy(connection = state) }
+                }
             }
         }
 
-        override fun onReady(passwordSet: Boolean) {
+        override fun onFatalError(source: WsClient, message: String) {
             scope.launch {
-                update { it.copy(passwordSet = passwordSet) }
-            }
-        }
+                if (client !== source) return@launch
 
-        override fun onFatalError(message: String) {
-            scope.launch {
                 fatal = true
                 connectJob?.cancel()
                 connectJob = null
-                client?.close("fatal")
                 client = null
-                vault.cancelActivePrompt()
+                source.close("fatal")
+                cancelAuthentication()
                 storage.clearPairing()
-                // The old pairing is gone, so a password saved for it must not
-                // survive into the next pairing.
-                if (storage.hasPassword()) storage.clearPassword()
+                storage.clearPassword()
                 pendingUnlockId = null
-                val reason = message.trim().trimEnd('。')
+                val reason = message.trim().trimEnd('。').ifBlank { "配对信息已失效" }
                 update {
                     it.copy(
                         paired = false,
                         passwordSet = false,
                         connection = ConnState.Disconnected(reason),
-                        modeReady = false,
-                        modeBusy = false,
+                        inputReady = false,
+                        inputBusy = false,
                         authBusy = false,
                         notice = "$reason。请重新配对。",
                     )
@@ -375,81 +386,92 @@ class UtochpadController(app: Application) {
             }
         }
 
-        override fun onUnlockRequest(id: String, username: String, domain: String) {
+        override fun onUnlockRequest(source: WsClient, id: String, username: String, domain: String) {
             scope.launch {
-                handleUnlockRequest(id, username, domain)
-            }
-        }
-
-        override fun onCancelUnlock(id: String) {
-            scope.launch {
-                if (pendingUnlockId == id) {
-                    vault.cancelActivePrompt()
+                if (client === source) {
+                    handleUnlockRequest(source, id, username, domain)
                 }
             }
         }
 
-        override fun onSetPassword(password: String) {
+        override fun onCancelUnlock(source: WsClient, id: String) {
             scope.launch {
-                handleSetPassword(password)
-            }
-        }
-
-        override fun onModeReady(mode: String) {
-            scope.launch {
-                if (mode == Protocol.MODE_INPUT) {
-                    update {
-                        it.copy(modeReady = true, modeBusy = false, modeError = null)
-                    }
-                    // Both devices are attached; start them from a neutral state.
-                    sendTouchFrame(emptyList())
-                    client?.sendRadialFrame(Protocol.radialNeutralFrame())
+                if (client === source && pendingUnlockId == id) {
+                    cancelAuthentication()
                 }
             }
         }
 
-        override fun onModeError(mode: String, message: String) {
+        override fun onSetPassword(source: WsClient, password: String) {
             scope.launch {
+                if (client === source) {
+                    handleSetPassword(source, password)
+                }
+            }
+        }
+
+        override fun onInputReady(source: WsClient) {
+            scope.launch {
+                if (client !== source) return@launch
+
+                update {
+                    it.copy(inputReady = true, inputBusy = false, inputError = null)
+                }
+                source.sendPtpFrame(Protocol.buildPtpFrame(emptyList()))
+                source.sendRadialFrame(Protocol.radialNeutralFrame())
+            }
+        }
+
+        override fun onInputError(source: WsClient, message: String) {
+            scope.launch {
+                if (client !== source) return@launch
+
                 update {
                     it.copy(
-                        modeReady = false,
-                        modeBusy = false,
-                        modeError = message.ifBlank { "无法启动输入设备，请重试。" },
+                        inputReady = false,
+                        inputBusy = false,
+                        inputError = message.ifBlank { "无法启动输入设备，请重试。" },
                     )
                 }
             }
         }
     }
 
-    private suspend fun handleUnlockRequest(id: String, username: String, domain: String) {
+    private suspend fun handleUnlockRequest(
+        source: WsClient,
+        id: String,
+        username: String,
+        domain: String,
+    ) {
         val account = if (domain.isBlank()) username else "$domain\\$username"
         if (!active) {
-            client?.sendUnlockResponse(id, false, null, "手机 App 不在前台")
+            source.sendUnlockResponse(id, false, null, "手机 App 不在前台")
             return
         }
 
         if (pendingUnlockId != null || _state.value.authBusy) {
-            client?.sendUnlockResponse(id, false, null, "手机正在处理另一个验证")
+            source.sendUnlockResponse(id, false, null, "手机正在处理另一个验证")
             return
         }
 
         if (!storage.hasPassword()) {
-            client?.sendUnlockResponse(id, false, null, "手机尚未保存 Windows 密码")
+            source.sendUnlockResponse(id, false, null, "手机尚未保存 Windows 密码")
             update { it.copy(notice = "电脑请求解锁，但手机尚未保存密码") }
             return
         }
 
         val activity = currentActivity
         if (activity == null) {
-            client?.sendUnlockResponse(id, false, null, "手机 App 不在前台")
+            source.sendUnlockResponse(id, false, null, "手机 App 不在前台")
             return
         }
 
         pendingUnlockId = id
+        authJob = coroutineContext[Job]
         update {
             it.copy(
                 authBusy = true,
-                notice = "电脑请求解锁：${account.ifBlank { "Windows" }}",
+                notice = "电脑请求解锁：$account",
             )
         }
 
@@ -457,47 +479,51 @@ class UtochpadController(app: Application) {
             when (val result = vault.decryptPassword(activity)) {
                 is VaultResult.Success -> {
                     val passwordB64 = Crypto.b64(result.value.toByteArray(Charsets.UTF_8))
-                    client?.sendUnlockResponse(id, true, passwordB64, null)
+                    source.sendUnlockResponse(id, true, passwordB64, null)
                 }
 
                 is VaultResult.Failure -> {
-                    client?.sendUnlockResponse(id, false, null, result.message)
+                    source.sendUnlockResponse(id, false, null, result.message)
                     update { it.copy(notice = result.message) }
                 }
 
                 VaultResult.Cancelled -> {
-                    client?.sendUnlockResponse(id, false, null, "指纹验证已取消")
+                    source.sendUnlockResponse(id, false, null, "指纹验证已取消")
                 }
             }
         } finally {
-            pendingUnlockId = null
-            update { it.copy(authBusy = false) }
+            if (authJob === coroutineContext[Job]) authJob = null
+            if (pendingUnlockId == id) {
+                pendingUnlockId = null
+                update { it.copy(authBusy = false) }
+            }
         }
     }
 
-    private suspend fun handleSetPassword(password: String) {
+    private suspend fun handleSetPassword(source: WsClient, password: String) {
         if (password.isEmpty()) {
-            client?.sendSetPasswordResult(false, "密码为空")
+            source.sendSetPasswordResult(false, "密码为空")
             return
         }
 
         if (_state.value.authBusy) {
-            client?.sendSetPasswordResult(false, "手机正在处理另一个验证")
+            source.sendSetPasswordResult(false, "手机正在处理另一个验证")
             return
         }
 
         val activity = currentActivity
         if (activity == null) {
-            client?.sendSetPasswordResult(false, "手机 App 不在前台")
+            source.sendSetPasswordResult(false, "手机 App 不在前台")
             return
         }
 
+        authJob = coroutineContext[Job]
         update { it.copy(authBusy = true, notice = "请在手机上验证指纹以保存密码") }
 
         try {
             when (val result = vault.storePassword(activity, password)) {
                 is VaultResult.Success -> {
-                    client?.sendSetPasswordResult(true, null)
+                    source.sendSetPasswordResult(true, null)
                     update {
                         it.copy(
                             passwordSet = true,
@@ -507,16 +533,19 @@ class UtochpadController(app: Application) {
                 }
 
                 is VaultResult.Failure -> {
-                    client?.sendSetPasswordResult(false, result.message)
+                    source.sendSetPasswordResult(false, result.message)
                     update { it.copy(notice = result.message) }
                 }
 
                 VaultResult.Cancelled -> {
-                    client?.sendSetPasswordResult(false, "指纹验证已取消")
+                    source.sendSetPasswordResult(false, "指纹验证已取消")
                 }
             }
         } finally {
-            update { it.copy(authBusy = false) }
+            if (authJob === coroutineContext[Job]) authJob = null
+            if (client === source) {
+                update { it.copy(authBusy = false) }
+            }
         }
     }
 

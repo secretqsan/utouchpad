@@ -1,6 +1,9 @@
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Utochpad.Contracts;
 using Utochpad.Panel.Controls;
 using Utochpad.Panel.Services;
 
@@ -8,7 +11,7 @@ namespace Utochpad.Panel.Pages;
 
 public sealed partial class PasswordPage : Page
 {
-    private bool _sending;
+    public PasswordViewModel ViewModel { get; } = new();
 
     public PasswordPage()
     {
@@ -19,78 +22,130 @@ public sealed partial class PasswordPage : Page
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         App.Service.Updated += OnServiceUpdated;
-        UpdateStatus(App.Service.Status);
+        ViewModel.UpdateFromStatus(App.Service.Status);
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e) =>
         App.Service.Updated -= OnServiceUpdated;
 
     private void OnServiceUpdated(object? sender, EventArgs e) =>
-        DispatcherQueue.TryEnqueue(() => UpdateStatus(App.Service.Status));
+        DispatcherQueue.TryEnqueue(() => ViewModel.UpdateFromStatus(App.Service.Status));
 
-    private void OnPasswordChanged(object sender, RoutedEventArgs e) =>
-        UpdateStatus(App.Service.Status);
-
-    private async void OnSendClick(object sender, RoutedEventArgs e) =>
-        await SendPasswordAsync();
-
-    private async void OnPasswordKeyDown(object sender, KeyRoutedEventArgs e)
+    private void OnPasswordKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key != Windows.System.VirtualKey.Enter)
             return;
 
         e.Handled = true;
-        await SendPasswordAsync();
+        if (ViewModel.SendCommand.CanExecute(null))
+            ViewModel.SendCommand.Execute(null);
+    }
+}
+
+public sealed partial class PasswordViewModel : ObservableObject
+{
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
+    public partial string Password { get; set; }
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
+    public partial bool IsSending { get; set; }
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
+    public partial bool IsConnected { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasPassword { get; set; }
+
+    [ObservableProperty]
+    public partial string NoticeMessage { get; set; }
+
+    [ObservableProperty]
+    public partial InfoBarSeverity NoticeSeverity { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsNoticeOpen { get; set; }
+
+    public PasswordViewModel()
+    {
+        Password = "";
+        NoticeMessage = "";
     }
 
-    private async Task SendPasswordAsync()
+    public string SendButtonText => IsSending ? "等待手机确认…" : "发送到手机";
+
+    public bool CanEditPassword => !IsSending;
+
+    public Visibility StatusVisibility =>
+        IsConnected ? Visibility.Visible : Visibility.Collapsed;
+
+    public string StatusText => HasPassword ? "已保存" : "未保存";
+
+    public StatusTone StatusTone =>
+        HasPassword ? StatusTone.Positive : StatusTone.Neutral;
+
+    public string HelpText => IsConnected
+        ? "请填写 Windows 账户密码，不是 PIN 码。"
+        : "手机未连接，请打开手机上的 Utochpad。";
+
+    public void UpdateFromStatus(UiStatus? status)
     {
-        var password = PasswordInput.Password;
-        if (_sending || string.IsNullOrEmpty(password) || App.Service.Status?.PhoneConnected != true)
+        IsConnected = status?.PhoneConnected == true;
+        HasPassword = status?.PhoneHasPassword == true;
+    }
+
+    partial void OnIsSendingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(SendButtonText));
+        OnPropertyChanged(nameof(CanEditPassword));
+    }
+
+    partial void OnIsConnectedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(StatusVisibility));
+        OnPropertyChanged(nameof(HelpText));
+    }
+
+    partial void OnHasPasswordChanged(bool value)
+    {
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusTone));
+    }
+
+    [RelayCommand(CanExecute = nameof(CanSend))]
+    private async Task SendAsync()
+    {
+        if (!CanSend())
             return;
 
-        _sending = true;
-        NoticeBar.Severity = InfoBarSeverity.Informational;
-        NoticeBar.Message = "请在手机上确认指纹…";
-        NoticeBar.IsOpen = true;
-        UpdateStatus(App.Service.Status);
+        IsSending = true;
+        ShowNotice("请在手机上确认指纹…", InfoBarSeverity.Informational);
 
         try
         {
-            await App.Service.SetPasswordAsync(password);
-            PasswordInput.Password = "";
-            NoticeBar.Severity = InfoBarSeverity.Success;
-            NoticeBar.Message = "已发送到手机";
+            await App.Service.SetPasswordAsync(Password);
+            Password = "";
+            ShowNotice("已发送到手机", InfoBarSeverity.Success);
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or System.Text.Json.JsonException)
+        catch (Exception ex)
         {
-            NoticeBar.Severity = InfoBarSeverity.Error;
-            NoticeBar.Message = ex.Message;
+            ShowNotice(ex.Message, InfoBarSeverity.Error);
         }
         finally
         {
-            _sending = false;
-            UpdateStatus(App.Service.Status);
+            IsSending = false;
         }
     }
 
-    private void UpdateStatus(UiPipeClient.UiStatus? status)
+    private bool CanSend() =>
+        !IsSending && IsConnected && !string.IsNullOrWhiteSpace(Password);
+
+    private void ShowNotice(string message, InfoBarSeverity severity)
     {
-        var connected = status?.PhoneConnected == true;
-        PasswordStatus.Visibility = status is null || !connected
-            ? Visibility.Collapsed
-            : Visibility.Visible;
-        if (status is not null && connected)
-        {
-            PasswordStatus.SetStatus(
-                status.PhoneHasPassword ? "已保存" : "未保存",
-                status.PhoneHasPassword ? StatusTone.Positive : StatusTone.Neutral);
-        }
-        HelpText.Text = connected
-            ? "请填写 Windows 账户密码，不是 PIN 码。"
-            : "手机未连接，请打开手机上的 Utochpad。";
-        SendButton.IsEnabled = !_sending && connected && !string.IsNullOrEmpty(PasswordInput.Password);
-        SendButton.Content = _sending ? "等待手机确认…" : "发送到手机";
-        PasswordInput.IsEnabled = !_sending;
+        NoticeMessage = message;
+        NoticeSeverity = severity;
+        IsNoticeOpen = true;
     }
 }

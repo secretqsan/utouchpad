@@ -1,7 +1,6 @@
 package com.secretqsan.utochpad.ui
 
 import android.content.ClipboardManager
-import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.clickable
@@ -32,14 +31,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.secretqsan.utochpad.AppUiState
-import com.secretqsan.utochpad.R
-import com.secretqsan.utochpad.SettingsActivity
 import com.secretqsan.utochpad.UtochpadCaptureActivity
 import com.secretqsan.utochpad.UtochpadController
 import kotlinx.coroutines.launch
@@ -47,7 +43,6 @@ import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -55,7 +50,6 @@ import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.extra.SuperDialog
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Scan
-import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -75,17 +69,12 @@ private fun friendlyPairError(ex: Throwable?): String {
         ex is UnknownHostException ->
             "找不到电脑，请重新扫描二维码。"
 
-        raw.contains("refused", ignoreCase = true) ->
-            "电脑拒绝了连接。请确认 Utochpad 正在运行，然后重试。"
-
-        // Messages written for the user by the PC (expired code, bad QR, ...).
         raw.contains("配对码") || raw.contains("二维码") || raw.contains("配对信息") -> raw
 
         else -> "配对失败，请重试。"
     }
 }
 
-/** Pairing page: brand mark, name and the one action, on a clean full screen. */
 @Composable
 fun PairScreen(controller: UtochpadController, state: AppUiState) {
     val scope = rememberCoroutineScope()
@@ -105,8 +94,6 @@ fun PairScreen(controller: UtochpadController, state: AppUiState) {
             if (result.isFailure) {
                 error = friendlyPairError(result.exceptionOrNull())
             } else {
-                // The page switches to the connection screen right away, so the
-                // toast is the only place this confirmation is still visible.
                 Toast.makeText(context, "配对成功", Toast.LENGTH_SHORT).show()
             }
             busy = false
@@ -120,7 +107,6 @@ fun PairScreen(controller: UtochpadController, state: AppUiState) {
         }
     }
 
-    // Our own capture activity hosts the camera preview and nothing else.
     val scanOptions = remember {
         ScanOptions().apply {
             setCaptureActivity(UtochpadCaptureActivity::class.java)
@@ -130,8 +116,6 @@ fun PairScreen(controller: UtochpadController, state: AppUiState) {
         }
     }
 
-    // The system bars are always hidden here, so their insets must not move the
-    // page when they animate. Only the cutout is a fixed part of the surface.
     Scaffold(contentWindowInsets = WindowInsets.displayCutout) { padding ->
         Box(
             modifier = Modifier
@@ -185,8 +169,6 @@ fun PairScreen(controller: UtochpadController, state: AppUiState) {
                     }
                 }
 
-                // Functional link, not a second button: one primary action stays
-                // the only filled surface on the page.
                 Text(
                     text = "无法扫码？使用配对码",
                     style = MiuixTheme.textStyles.footnote1,
@@ -201,8 +183,6 @@ fun PairScreen(controller: UtochpadController, state: AppUiState) {
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
 
-                // Pairing errors come from the last attempt or from a pairing
-                // the PC has invalidated; both are functional, not decoration.
                 (error ?: state.notice)?.let {
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -215,26 +195,13 @@ fun PairScreen(controller: UtochpadController, state: AppUiState) {
                 }
             }
 
-            IconButton(
-                onClick = {
-                    context.startActivity(Intent(context, SettingsActivity::class.java))
-                },
+            SettingsIconButton(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(end = 14.dp, top = 12.dp),
-                backgroundColor = MiuixTheme.colorScheme.surfaceVariant,
-                cornerRadius = 22.dp,
-            ) {
-                Icon(
-                    imageVector = MiuixIcons.Settings,
-                    contentDescription = stringResource(R.string.settings_title),
-                    modifier = Modifier.size(22.dp),
-                )
-            }
+            )
         }
 
-        // Must stay inside the Scaffold: SuperDialog registers with the
-        // Scaffold's popup host through composition locals.
         SuperDialog(
             show = showManual,
             title = "使用配对码",

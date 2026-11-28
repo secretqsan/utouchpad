@@ -1,18 +1,12 @@
 using System.IO.Pipes;
-using System.Text;
-using System.Text.Json;
 using Serilog;
+using StreamJsonRpc;
+using Utochpad.Contracts;
 
 namespace Utochpad.CredentialProvider;
 
-/// <summary>
-/// Runs inside LogonUI; talks to the service through a machine-wide named pipe.
-/// </summary>
 internal static class CpIpcClient
 {
-    private const string PipeName = "utochpad-cp";
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-
     public static CpUnlockResponse RequestUnlock(string username, string domain, int timeoutSeconds)
     {
         var request = new CpUnlockRequest
@@ -26,50 +20,34 @@ internal static class CpIpcClient
         {
             using var pipe = new NamedPipeClientStream(
                 ".",
-                PipeName,
+                UtochpadNames.PipeCp,
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous);
 
-            // The service creates up to four instances. Give it a little more
-            // room than a single connect attempt so a busy pipe does not turn
-            // into a misleading "service is not running" message.
             pipe.Connect(5000);
 
-            using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true)
-            {
-                NewLine = "\n",
-            };
-            writer.WriteLine(JsonSerializer.Serialize(request, JsonOptions));
-            writer.Flush();
+            using var rpc = JsonRpc.Attach(pipe);
+            var proxy = rpc.Attach<ICpRpc>();
 
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds + 5));
-            using var reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
-            var line = reader.ReadLineAsync(timeout.Token).GetAwaiter().GetResult();
-            if (line is null)
-            {
-                return new CpUnlockResponse
-                {
-                    Id = request.Id,
-                    Ok = false,
-                    Error = "Utochpad 服务没有响应",
-                };
-            }
-
-            return JsonSerializer.Deserialize<CpUnlockResponse>(line, JsonOptions) ?? new CpUnlockResponse
-            {
-                Id = request.Id,
-                Ok = false,
-                Error = "无法解析 Utochpad 服务的响应",
-            };
+            return proxy.RequestUnlockAsync(request, timeout.Token).GetAwaiter().GetResult();
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
             Log.Warning("Timed out waiting for the Utochpad service: {Error}", ex.Message);
             return new CpUnlockResponse
             {
-                Id = request.Id,
                 Ok = false,
                 Error = "等待手机验证超时",
+            };
+        }
+        catch (RemoteInvocationException ex)
+        {
+            Log.Warning(ex, "The Utochpad service rejected the unlock request");
+            return new CpUnlockResponse
+            {
+                Ok = false,
+                Error = "手机验证失败，请重试。",
             };
         }
         catch (Exception ex)
@@ -78,32 +56,14 @@ internal static class CpIpcClient
                 ex,
                 "Failed to contact the Utochpad service " +
                 "(pipe={Pipe}, user={User}, session={Session})",
-                PipeName,
+                UtochpadNames.PipeCp,
                 Environment.UserName,
                 System.Diagnostics.Process.GetCurrentProcess().SessionId);
             return new CpUnlockResponse
             {
-                Id = request.Id,
                 Ok = false,
                 Error = "Utochpad 服务未运行。请先启动服务。",
             };
         }
-    }
-
-    private sealed class CpUnlockRequest
-    {
-        public string Id { get; set; } = Guid.NewGuid().ToString("N");
-        public string Method { get; set; } = "unlock";
-        public string Username { get; set; } = "";
-        public string Domain { get; set; } = "";
-        public int TimeoutSeconds { get; set; } = 30;
-    }
-
-    internal sealed class CpUnlockResponse
-    {
-        public string Id { get; set; } = "";
-        public bool Ok { get; set; }
-        public string? PasswordB64 { get; set; }
-        public string? Error { get; set; }
     }
 }

@@ -3,7 +3,6 @@ package com.secretqsan.utochpad.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -19,19 +18,14 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import top.yukonga.miuix.kmp.basic.Text
 
-/**
- * Soft UI palette for the touchpad page: one base colour shaped only by paired
- * light/dark shadows. Every other screen uses Miuix.
- */
 @Immutable
 internal data class SoftPalette(
     val isDark: Boolean,
@@ -119,16 +113,11 @@ internal val DarkSoftPalette = SoftPalette(
 
 internal val LocalSoft = staticCompositionLocalOf<SoftPalette> { DarkSoftPalette }
 
-/** Provides the soft palette for the selected appearance. */
 @Composable
 internal fun SoftTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
     val palette = if (darkTheme) DarkSoftPalette else LightSoftPalette
     CompositionLocalProvider(LocalSoft provides palette, content = content)
 }
-
-// ---------------------------------------------------------------------------
-// Drawing primitives
-// ---------------------------------------------------------------------------
 
 private fun DrawScope.shapePath(shape: Shape): Path {
     val path = Path()
@@ -136,12 +125,8 @@ private fun DrawScope.shapePath(shape: Shape): Path {
     return path
 }
 
-/**
- * Soft base sheet with an engraved grid: every line is drawn twice, a dark
- * groove on the upper-left and a light one on the lower-right.
- */
 @Composable
-internal fun Modifier.softBackground(grid: Boolean = true): Modifier {
+internal fun Modifier.softBackground(): Modifier {
     val soft = LocalSoft.current
     return drawBehind {
         drawRect(
@@ -162,56 +147,51 @@ internal fun Modifier.softBackground(grid: Boolean = true): Modifier {
             ),
         )
 
-        if (grid) {
-            val step = 36.dp.toPx()
-            val stroke = 1.dp.toPx()
-            val lip = 0.55.dp.toPx()
+        val step = 36.dp.toPx()
+        val stroke = 1.dp.toPx()
+        val lip = 0.55.dp.toPx()
 
-            var x = step
-            while (x < size.width) {
-                drawLine(
-                    color = soft.gridDark,
-                    start = Offset(x - lip, 0f),
-                    end = Offset(x - lip, size.height),
-                    strokeWidth = stroke,
-                )
-                drawLine(
-                    color = soft.gridLight,
-                    start = Offset(x + lip, 0f),
-                    end = Offset(x + lip, size.height),
-                    strokeWidth = stroke,
-                )
-                x += step
-            }
+        var x = step
+        while (x < size.width) {
+            drawLine(
+                color = soft.gridDark,
+                start = Offset(x - lip, 0f),
+                end = Offset(x - lip, size.height),
+                strokeWidth = stroke,
+            )
+            drawLine(
+                color = soft.gridLight,
+                start = Offset(x + lip, 0f),
+                end = Offset(x + lip, size.height),
+                strokeWidth = stroke,
+            )
+            x += step
+        }
 
-            var y = step
-            while (y < size.height) {
-                drawLine(
-                    color = soft.gridDark,
-                    start = Offset(0f, y - lip),
-                    end = Offset(size.width, y - lip),
-                    strokeWidth = stroke,
-                )
-                drawLine(
-                    color = soft.gridLight,
-                    start = Offset(0f, y + lip),
-                    end = Offset(size.width, y + lip),
-                    strokeWidth = stroke,
-                )
-                y += step
-            }
+        var y = step
+        while (y < size.height) {
+            drawLine(
+                color = soft.gridDark,
+                start = Offset(0f, y - lip),
+                end = Offset(size.width, y - lip),
+                strokeWidth = stroke,
+            )
+            drawLine(
+                color = soft.gridLight,
+                start = Offset(0f, y + lip),
+                end = Offset(size.width, y + lip),
+                strokeWidth = stroke,
+            )
+            y += step
         }
     }
 }
 
-/** Element pressed out of the base: light and dark shadow plus a soft face. */
 @Composable
 internal fun Modifier.softRaised(
     shape: Shape = RoundedCornerShape(20.dp),
     offset: Dp = 4.dp,
     blur: Dp = 9.dp,
-    topColor: Color = LocalSoft.current.raisedTop,
-    bottomColor: Color = LocalSoft.current.raisedBottom,
 ): Modifier {
     val soft = LocalSoft.current
     return this
@@ -235,7 +215,7 @@ internal fun Modifier.softRaised(
             drawPath(
                 path = shapePath(shape),
                 brush = Brush.linearGradient(
-                    colors = listOf(topColor, bottomColor),
+                    colors = listOf(soft.raisedTop, soft.raisedBottom),
                     start = Offset.Zero,
                     end = Offset(size.width, size.height),
                 ),
@@ -243,38 +223,25 @@ internal fun Modifier.softRaised(
         }
 }
 
-// ---------------------------------------------------------------------------
-// Components used by the touchpad page
-// ---------------------------------------------------------------------------
-
-/** Soft label on the base sheet. */
 @Composable
 internal fun SoftText(
     text: String,
     modifier: Modifier = Modifier,
     color: Color? = null,
     fontSize: TextUnit = 13.sp,
-    fontWeight: FontWeight = FontWeight.Normal,
     letterSpacing: TextUnit = 0.1.sp,
-    lineHeight: TextUnit = TextUnit.Unspecified,
-    maxLines: Int = 1,
-    textAlign: TextAlign? = null,
 ) {
     Text(
         text = text,
         modifier = modifier,
         color = color ?: LocalSoft.current.ink,
         fontSize = fontSize,
-        fontWeight = fontWeight,
         letterSpacing = letterSpacing,
-        lineHeight = lineHeight,
-        maxLines = maxLines,
+        maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        textAlign = textAlign,
     )
 }
 
-/** Small status LED with a soft halo instead of a hard bezel. */
 @Composable
 internal fun StatusLed(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier.size(10.dp)) {

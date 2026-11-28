@@ -1,9 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Scan page entry point: a single DecoratedBarcodeView that pulls in our own
-  scanner layout below through zxing's zxing_scanner_layout attribute, so no
-  library layout has to be shadowed.
--->
 <merge xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 

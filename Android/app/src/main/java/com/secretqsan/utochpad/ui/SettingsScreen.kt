@@ -44,7 +44,6 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-/** Settings screen in Miuix style. */
 @Composable
 fun SettingsScreen(
     controller: UtochpadController,
@@ -148,8 +147,6 @@ fun SettingsScreen(
             Spacer(Modifier.height(28.dp))
         }
 
-        // Must stay inside the Scaffold: SuperDialog registers with the
-        // Scaffold's popup host through composition locals.
         SuperDialog(
             show = showUnpair,
             title = stringResource(R.string.unpair_dialog_title),
@@ -193,4 +190,3 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
         content = content,
     )
 }
-

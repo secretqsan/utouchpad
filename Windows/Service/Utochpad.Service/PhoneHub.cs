@@ -5,15 +5,11 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Utochpad.Service.Crypto;
+using Utochpad.Contracts;
 using Utochpad.Service.Protocol;
 
 namespace Utochpad.Service;
 
-/// <summary>
-/// Single entry point for the phone connection. Performs pairing and session
-/// handshakes, then hands the encrypted channel to <see cref="PhoneSession"/>.
-/// </summary>
 public sealed class PhoneHub
 {
     private readonly ServiceConfig _config;
@@ -58,31 +54,24 @@ public sealed class PhoneHub
         get { lock (_gate) return _session?.PasswordSet == true; }
     }
 
-    public string? PendingUnlockUser
-    {
-        get { lock (_gate) return _session?.PendingUnlockUser; }
-    }
-
     public UiStatus GetStatus() => new()
     {
-        // Match the panel's three-part version string (2.0.0, not 2.0.0.0).
-        Version = typeof(PhoneHub).Assembly.GetName().Version?.ToString(3) ?? "2.0.0",
+        Version = typeof(PhoneHub).Assembly.GetName().Version!.ToString(3),
         Paired = Paired,
         PairVersion = PairVersion,
         PhoneConnected = PhoneConnected,
         PhoneHasPassword = PhoneHasPassword,
+        DeviceName = _config.PairedDeviceName,
         ViiperRunning = _viiper.IsProcessRunning,
-        PendingUnlockUser = PendingUnlockUser,
-        Port = _config.Port,
+        ViiperVersion = _viiper.Version,
         Hosts = GetLanAddresses(),
-        DataDirectory = _paths.DataDirectory,
-        LogDirectory = _paths.LogDirectory,
+        PreferredHost = _config.PreferredHost,
     };
 
     public PairInfo BeginPairing()
     {
-        var tokenBytes = RandomNumberGenerator.GetBytes(18);
-        var token = Base64Url(tokenBytes);
+        var token = System.Buffers.Text.Base64Url.EncodeToString(
+            RandomNumberGenerator.GetBytes(18));
         var expires = DateTimeOffset.UtcNow.AddMinutes(5);
         int pairVersion;
 
@@ -94,11 +83,10 @@ public sealed class PhoneHub
 
         var payload = new PairQrPayload
         {
-            V = UtochpadConstants.ProtocolVersion,
             Name = Environment.MachineName,
-            Hosts = GetLanAddresses(),
+            Host = GetAdvertisedHost(),
             Port = _config.Port,
-            Pub = Convert.ToBase64String(_config.GetPublicKey()),
+            CertSha256 = Convert.ToBase64String(_config.GetCertificateSha256()),
             Token = token,
         };
 
@@ -107,40 +95,91 @@ public sealed class PhoneHub
         return new PairInfo
         {
             QrJson = qrJson,
-            ManualCode = Base64Url(Encoding.UTF8.GetBytes(qrJson)),
+            ManualCode = System.Buffers.Text.Base64Url.EncodeToString(
+                Encoding.UTF8.GetBytes(qrJson)),
             ExpiresAt = expires,
             PairVersion = pairVersion,
         };
     }
 
-    public void CancelPairing()
+    public async Task<(int StatusCode, PairResponse? Response, string? Error)> PairAsync(
+        PairRequest request, CancellationToken cancellationToken)
     {
-        lock (_gate) _pairToken = null;
-    }
+        var token = request.Token ?? "";
+        var deviceId = request.DeviceId ?? "";
+        var deviceName = string.IsNullOrWhiteSpace(request.DeviceName)
+            ? "Android"
+            : request.DeviceName.Trim();
+        if (deviceName.Length > 128)
+            deviceName = deviceName[..128];
 
-    public async Task UnpairAsync(CancellationToken cancellationToken = default)
-    {
-        PhoneSession? session;
+        if (deviceId.Length is < 8 or > 128)
+            return (StatusCodes.Status400BadRequest, null, "配对失败，请重新扫描二维码。");
+
+        // Validate and consume the one-time token under the same lock so two
+        // concurrent pair requests cannot both succeed.
+        var tokenHash = Encoding.UTF8.GetBytes(token);
+        bool tokenValid;
         lock (_gate)
         {
-            _pairToken = null;
-            session = _session;
+            var expected = _pairToken;
+            tokenValid = expected is not null &&
+                expected.ExpiresAt >= DateTimeOffset.UtcNow &&
+                CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(expected.Token), tokenHash);
+
+            if (tokenValid)
+                _pairToken = null;
+        }
+
+        if (!tokenValid)
+            return (StatusCodes.Status409Conflict, null,
+                "配对码无效或已过期，请在电脑上重新生成二维码");
+
+        var deviceToken = System.Buffers.Text.Base64Url.EncodeToString(
+            RandomNumberGenerator.GetBytes(32));
+        var deviceTokenHash = Convert.ToBase64String(
+            SHA256.HashData(Encoding.UTF8.GetBytes(deviceToken)));
+
+        _config.SavePairedPhone(deviceTokenHash, deviceId, deviceName, _paths.DataDirectory);
+
+        PhoneSession? previousSession;
+        lock (_gate)
+        {
+            _pairVersion++;
+            previousSession = _session;
             _session = null;
         }
 
-        _config.ClearPairing(_paths.DataDirectory);
-
-        if (session is not null)
+        if (previousSession is not null)
         {
-            using var closeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            closeTimeout.CancelAfter(TimeSpan.FromSeconds(2));
-            await session.CloseAsync(closeTimeout.Token).ConfigureAwait(false);
+            using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await previousSession.CloseAsync(closeTimeout.Token).ConfigureAwait(false);
+            await _viiper.LeaveAsync().ConfigureAwait(false);
         }
 
-        // Await teardown: a new pairing must not race an old leave that would
-        // detach the fresh devices.
-        await _viiper.LeaveAsync().ConfigureAwait(false);
-        _logger.LogInformation("Pairing removed");
+        return (StatusCodes.Status200OK,
+            new PairResponse(deviceToken),
+            null);
+    }
+
+    public bool IsAuthorized(string? deviceToken) => _config.MatchesDeviceToken(deviceToken);
+
+    public string GetAdvertisedHost()
+    {
+        var hosts = GetLanAddresses();
+        var preferred = _config.PreferredHost;
+        return preferred is not null && Array.IndexOf(hosts, preferred) >= 0 ? preferred : hosts[0];
+    }
+
+    public (bool Ok, string? Error) SetPreferredHost(string? host)
+    {
+        if (!string.IsNullOrEmpty(host) && Array.IndexOf(GetLanAddresses(), host) < 0)
+            return (false, "该地址不是本机当前的局域网地址");
+
+        _config.PreferredHost = string.IsNullOrEmpty(host) ? null : host;
+        _config.Save(_paths.DataDirectory);
+        return (true, null);
     }
 
     public async Task<(bool Ok, string? Password, string? Error)> RequestUnlockAsync(
@@ -170,7 +209,8 @@ public sealed class PhoneHub
         }
     }
 
-    public async Task<(bool Ok, string? Error)> SetPasswordAsync(string password, CancellationToken cancellationToken)
+    public async Task<(bool Ok, string? Error)> SetPasswordAsync(
+        string password, CancellationToken cancellationToken)
     {
         PhoneSession? session;
         lock (_gate) session = _session;
@@ -193,55 +233,84 @@ public sealed class PhoneHub
     {
         try
         {
-            var first = await ReceiveTextAsync(socket, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+            var first = await ReceiveTextAsync(
+                socket, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
             if (first is null)
             {
                 await CloseAsync(socket, "handshake timeout", cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            WsHandshakeMessage? message;
+            WsHelloMessage? hello;
             try
             {
-                message = JsonSerializer.Deserialize<WsHandshakeMessage>(first, JsonDefaults.Options);
+                hello = JsonSerializer.Deserialize<WsHelloMessage>(first, JsonDefaults.Options);
             }
             catch
             {
-                await CloseAsync(socket, "bad handshake", cancellationToken).ConfigureAwait(false);
+                await CloseAsync(socket, "bad hello", cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            if (message is null || message.V != UtochpadConstants.ProtocolVersion)
+            if (hello?.T != WsMessageTypes.Hello || hello.DeviceId != _config.PairedDeviceId)
             {
-                await RejectAsync(
-                    socket,
-                    "version",
-                    "手机和电脑上的 Utochpad 版本不一致，请都更新到最新版本。",
-                    cancellationToken).ConfigureAwait(false);
+                await SendAsync(socket, new WsControlMessage
+                {
+                    T = WsMessageTypes.Error,
+                    Code = "device",
+                    Message = "电脑没有这台手机的配对记录",
+                }, cancellationToken).ConfigureAwait(false);
+                await CloseAsync(socket, "unpaired device", cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            if (message.T == WsMessageTypes.Pair)
+            var session = new PhoneSession(
+                socket,
+                _viiper,
+                hello.PasswordSet == true,
+                _loggerFactory.CreateLogger<PhoneSession>());
+
+            PhoneSession? previous;
+            lock (_gate)
             {
-                await HandlePairAsync(socket, message, cancellationToken).ConfigureAwait(false);
-                return;
+                previous = _session;
+                _session = session;
             }
 
-            if (message.T != WsMessageTypes.Hello)
+            if (previous is not null)
             {
-                await CloseAsync(socket, "unknown handshake", cancellationToken).ConfigureAwait(false);
-                return;
+                using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await previous.CloseAsync(closeTimeout.Token).ConfigureAwait(false);
             }
 
-            await HandleSessionAsync(socket, message, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await SendAsync(socket, new WsControlMessage
+                {
+                    T = WsMessageTypes.Ready,
+                }, cancellationToken).ConfigureAwait(false);
+
+                await session.RunAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                bool current;
+                lock (_gate)
+                {
+                    current = ReferenceEquals(_session, session);
+                    if (current)
+                        _session = null;
+                }
+
+                if (current)
+                    await _viiper.LeaveAsync().ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException)
         {
-            // service shutdown
         }
-        catch (WebSocketException ex)
+        catch (WebSocketException)
         {
-            _logger.LogDebug(ex, "WebSocket closed during handshake");
         }
         catch (Exception ex)
         {
@@ -250,269 +319,8 @@ public sealed class PhoneHub
         }
     }
 
-    private async Task HandlePairAsync(
-        WebSocket socket, WsHandshakeMessage message, CancellationToken cancellationToken)
-    {
-        var token = message.Token ?? "";
-        var phonePubBase64 = message.PhonePub ?? "";
-        var deviceId = message.DeviceId ?? "";
-        var deviceName = message.DeviceName ?? "Android";
-
-        PairToken? expected;
-        lock (_gate) expected = _pairToken;
-
-        if (expected is null || expected.ExpiresAt < DateTimeOffset.UtcNow ||
-            !CryptoUtil.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(expected.Token),
-                Encoding.UTF8.GetBytes(token)))
-        {
-            await RejectAsync(
-                socket,
-                "pair_token",
-                "配对码无效或已过期，请在电脑上重新生成二维码",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        if (deviceId.Length is < 8 or > 128 || phonePubBase64.Length == 0)
-        {
-            await RejectAsync(
-                socket,
-                "pair_request",
-                "配对失败，请重新扫描二维码。",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        byte[] phonePub;
-        byte[] pairKey;
-        try
-        {
-            phonePub = Convert.FromBase64String(phonePubBase64);
-            var shared = CryptoUtil.DeriveSharedSecret(_config.GetPrivateKey(), phonePub);
-            pairKey = CryptoUtil.DerivePairKey(shared);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Invalid phone public key");
-            await RejectAsync(
-                socket,
-                "pair_key",
-                "配对失败，请重新扫描二维码。",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        // Proof of possession: the phone must know the private key matching phonePub.
-        var proofText = "pair|" + token;
-        var expectedProof = CryptoUtil.Hmac(pairKey, proofText);
-        byte[] actualProof;
-        try
-        {
-            actualProof = Convert.FromBase64String(message.Proof ?? "");
-        }
-        catch
-        {
-            actualProof = [];
-        }
-
-        if (!CryptoUtil.FixedTimeEquals(expectedProof, actualProof))
-        {
-            await RejectAsync(
-                socket,
-                "pair_proof",
-                "配对失败，请重新扫描二维码。",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        _config.SavePairedPhone(Convert.ToBase64String(phonePub), deviceId, deviceName, _paths.DataDirectory);
-
-        PhoneSession? previousSession;
-        lock (_gate)
-        {
-            _pairToken = null;
-            _pairVersion++;
-            previousSession = _session;
-            _session = null;
-        }
-
-        if (previousSession is not null)
-        {
-            using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            await previousSession.CloseAsync(closeTimeout.Token).ConfigureAwait(false);
-        }
-
-        await SendHandshakeAsync(socket, new WsHandshakeMessage
-        {
-            T = WsMessageTypes.PairOk,
-            V = UtochpadConstants.ProtocolVersion,
-            ServicePub = Convert.ToBase64String(_config.GetPublicKey()),
-            Message = Environment.MachineName,
-        }, cancellationToken).ConfigureAwait(false);
-
-        _logger.LogInformation("Paired with {DeviceName} ({DeviceId})", deviceName, deviceId);
-        await CloseAsync(socket, "paired", cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task HandleSessionAsync(
-        WebSocket socket, WsHandshakeMessage hello, CancellationToken cancellationToken)
-    {
-        if (!_config.IsPaired || hello.DeviceId != _config.PairedDeviceId)
-        {
-            await RejectAsync(
-                socket,
-                "not_paired",
-                "电脑没有这台手机的配对记录",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        byte[] nonceP;
-        try
-        {
-            nonceP = Convert.FromBase64String(hello.NonceP ?? "");
-        }
-        catch
-        {
-            nonceP = [];
-        }
-
-        if (nonceP.Length != 16)
-        {
-            await CloseAsync(socket, "bad nonce", cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        // The pairing record was proven usable at load time (ServiceConfig),
-        // so key derivation here cannot fail on stored data.
-        var pairedPub = Convert.FromBase64String(_config.PairedPhonePublicKey!);
-        var sharedSecret = CryptoUtil.DeriveSharedSecret(_config.GetPrivateKey(), pairedPub);
-        var pairKey = CryptoUtil.DerivePairKey(sharedSecret);
-
-        var nonceS = RandomNumberGenerator.GetBytes(16);
-        var serverProof = CryptoUtil.Hmac(pairKey, CryptoUtil.ProofText("server", nonceP, nonceS));
-
-        await SendHandshakeAsync(socket, new WsHandshakeMessage
-        {
-            T = WsMessageTypes.Challenge,
-            V = UtochpadConstants.ProtocolVersion,
-            NonceS = Convert.ToBase64String(nonceS),
-            Proof = Convert.ToBase64String(serverProof),
-        }, cancellationToken).ConfigureAwait(false);
-
-        var authText = await ReceiveTextAsync(socket, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
-        if (authText is null)
-        {
-            await CloseAsync(socket, "auth timeout", cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        WsHandshakeMessage? auth;
-        try
-        {
-            auth = JsonSerializer.Deserialize<WsHandshakeMessage>(authText, JsonDefaults.Options);
-        }
-        catch
-        {
-            auth = null;
-        }
-
-        var expectedClientProof = CryptoUtil.Hmac(pairKey, CryptoUtil.ProofText("client", nonceP, nonceS));
-        byte[] actualClientProof;
-        try
-        {
-            actualClientProof = Convert.FromBase64String(auth?.Proof ?? "");
-        }
-        catch
-        {
-            actualClientProof = [];
-        }
-
-        if (auth?.T != WsMessageTypes.Auth || !CryptoUtil.FixedTimeEquals(expectedClientProof, actualClientProof))
-        {
-            _logger.LogWarning("Rejected phone session with invalid proof");
-            await RejectAsync(
-                socket,
-                "auth",
-                "配对信息已失效，请重新配对。",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        var (clientToServer, serverToClient) = CryptoUtil.DeriveSessionKeys(pairKey, nonceP, nonceS);
-
-        var session = new PhoneSession(
-            socket,
-            _viiper,
-            // The names are from the phone's point of view: data the PC sends is
-            // sealed with the server-to-client key, data it receives is opened
-            // with the client-to-server key.
-            new AeadSession(serverToClient),
-            new AeadSession(clientToServer),
-            hello.PasswordSet == true,
-            _loggerFactory.CreateLogger<PhoneSession>());
-
-        PhoneSession? previous;
-        lock (_gate)
-        {
-            previous = _session;
-            _session = session;
-        }
-
-        if (previous is not null)
-        {
-            using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            await previous.CloseAsync(closeTimeout.Token).ConfigureAwait(false);
-        }
-
-        try
-        {
-            await SendHandshakeAsync(socket, new WsHandshakeMessage
-            {
-                T = WsMessageTypes.Ready,
-                V = UtochpadConstants.ProtocolVersion,
-            }, cancellationToken).ConfigureAwait(false);
-
-            _logger.LogInformation("Phone session established ({DeviceName})", _config.PairedDeviceName);
-
-            await session.RunAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            bool current;
-            lock (_gate)
-            {
-                current = ReferenceEquals(_session, session);
-                if (current)
-                    _session = null;
-            }
-
-            if (current)
-                await _viiper.LeaveAsync().ConfigureAwait(false);
-
-            _logger.LogInformation("Phone session closed");
-        }
-    }
-
-    /// <summary>Sends an error handshake and closes the socket.</summary>
-    private static async Task RejectAsync(
-        WebSocket socket, string code, string message, CancellationToken cancellationToken)
-    {
-        await SendHandshakeAsync(socket, new WsHandshakeMessage
-        {
-            T = WsMessageTypes.Error,
-            Code = code,
-            Message = message,
-        }, cancellationToken).ConfigureAwait(false);
-
-        // The close reason is only a diagnostic; the code, with underscores
-        // replaced, is the readable form ("pair_token" -> "pair token").
-        await CloseAsync(socket, code.Replace('_', ' '), cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task SendHandshakeAsync(
-        WebSocket socket, WsHandshakeMessage message, CancellationToken cancellationToken)
+    private static async Task SendAsync(
+        WebSocket socket, WsControlMessage message, CancellationToken cancellationToken)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(message, JsonDefaults.Options);
         await socket.SendAsync(json, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
@@ -532,7 +340,7 @@ public sealed class PhoneHub
             while (true)
             {
                 var result = await socket.ReceiveAsync(chunk, timeoutCts.Token).ConfigureAwait(false);
-                if (result.MessageType == WebSocketMessageType.Close)
+                if (result.MessageType is WebSocketMessageType.Close or WebSocketMessageType.Binary)
                     return null;
 
                 buffer.Write(chunk, 0, result.Count);
@@ -559,15 +367,11 @@ public sealed class PhoneHub
             }
             catch
             {
-                // best effort
             }
         }
     }
 
-    private static string Base64Url(byte[] data) =>
-        Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-
-    public static string[] GetLanAddresses()
+    public string[] GetLanAddresses()
     {
         var addresses = new List<string>();
 
@@ -595,8 +399,6 @@ public sealed class PhoneHub
         if (addresses.Count == 0)
             addresses.Add("127.0.0.1");
 
-        // The phone tries these in order. Prefer typical home/office LAN
-        // ranges over virtual adapters and unusual networks.
         addresses.Sort((left, right) => LanScore(left).CompareTo(LanScore(right)));
         return addresses.ToArray();
     }
@@ -607,9 +409,8 @@ public sealed class PhoneHub
         if (address.StartsWith("10.", StringComparison.Ordinal)) return 1;
         if (address.StartsWith("172.", StringComparison.Ordinal))
         {
-            var parts = address.Split('.');
-            if (parts.Length > 1 && int.TryParse(parts[1], out var second) &&
-                second is >= 16 and <= 31)
+            var second = int.Parse(address.Split('.')[1]);
+            if (second is >= 16 and <= 31)
                 return 2;
         }
 

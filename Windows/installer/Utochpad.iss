@@ -10,10 +10,10 @@
 ; installed separately and are neither checked nor installed here.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #error AppVersion is not defined. Build via Windows\installer\build-installer.ps1 (VERSION comes from .env).
 #endif
 #ifndef AppVersionQuad
-  #define AppVersionQuad "2.0.0.0"
+  #error AppVersionQuad is not defined. Build via Windows\installer\build-installer.ps1.
 #endif
 #ifndef StagingDir
   #define StagingDir "..\..\.build\installer\staging"
@@ -35,6 +35,9 @@ AppPublisher=Utochpad
 DefaultDirName={autopf}\Utochpad
 DefaultGroupName=Utochpad
 DisableProgramGroupPage=yes
+; The directory page is only offered on a fresh install; upgrading keeps the
+; existing install path (UsePreviousAppDir=yes).
+DisableDirPage=auto
 AllowNoIcons=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
@@ -77,7 +80,6 @@ chinesesimplified.PurgeData=是否同时删除配对数据和日志？%n%n选择
 chinesesimplified.UsbipReadyNote=未检测到 USBip 驱动。触控板和旋钮需要它；安装完成后请手动安装：%nhttps://github.com/vadimgrn/usbip-win2
 chinesesimplified.UsbipMissing=未检测到 USBip 驱动，触控板和旋钮将无法使用。%n%n请手动安装 USBip：%nhttps://github.com/vadimgrn/usbip-win2%n%n安装后建议重启电脑，或在“服务”中重启 UtochpadService。
 chinesesimplified.UpgradeNote=检测到旧版本。升级后可能需要重新配对手机并重新发送 Windows 密码。
-chinesesimplified.AppDescription=手机触控板、Surface Dial 与指纹解锁
 
 english.AppComment=Utochpad phone touchpad and fingerprint unlock
 english.CreateDesktopIcon=Create a desktop shortcut
@@ -91,7 +93,6 @@ english.PurgeData=Delete pairing data and logs as well?%n%nChoose No to keep the
 english.UsbipReadyNote=The USBip driver was not detected. The touchpad and dial require it; install it manually after setup:%nhttps://github.com/vadimgrn/usbip-win2
 english.UsbipMissing=The USBip driver was not detected. The touchpad and dial will not work.%n%nInstall USBip manually:%nhttps://github.com/vadimgrn/usbip-win2%n%nRestart Windows (or UtochpadService) after installing it.
 english.UpgradeNote=An older installation was detected. You may need to pair the phone and send the Windows password again after upgrading.
-english.AppDescription=Phone touchpad, Surface Dial and fingerprint unlock
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:OptionalTasks}"
@@ -239,7 +240,6 @@ begin
   KillProcess('Utochpad.exe');
   KillProcess('utochpad-settings.exe');
   KillProcess('Utouchpad.Winapp.exe');
-  KillProcess('viiper.exe');
   KillProcess('Utochpad.Service.exe');
   KillProcess('Utouchpad.Service.exe');
 end;
@@ -382,9 +382,9 @@ begin
   end
   else if CurStep = ssDone then
   begin
-    // [Run] is processed before ssPostInstall, so the service is created
-    // after [Run] has finished. Start it here instead of from [Run]; the
-    // panel launched from [Run] polls and will pick it up.
+    // ssPostInstall created the service; [Run] has already launched the panel,
+    // which polls until the service answers. Start it here so the panel picks
+    // it up without a separate launcher step.
     if not StartService(ServiceNameConst) then
     begin
       Log('UtochpadService is not running after installation.');

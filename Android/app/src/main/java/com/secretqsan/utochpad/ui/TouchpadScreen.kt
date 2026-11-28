@@ -53,11 +53,6 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
 
-/**
- * Landscape input page: the whole screen is the pad, with the radial knob on
- * the right. Every finger is forwarded as a raw PTP contact; Windows decides
- * whether it was a tap, a scroll or a swipe.
- */
 @Composable
 fun TouchpadScreen(
     controller: UtochpadController,
@@ -77,8 +72,6 @@ fun TouchpadScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    // Every frame is forwarded, including the pointer-up that
-                    // ends a gesture; the pad does no gesture recognition.
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Main)
@@ -88,8 +81,6 @@ fun TouchpadScreen(
                 },
         )
 
-        // Overlay elements are siblings above the pad; only the settings button
-        // and the dial consume touches.
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -131,13 +122,11 @@ fun TouchpadScreen(
     }
 }
 
-/** Radial ring: the outer annulus sends relative dial deltas, the inner disc is the button. */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modifier) {
     var knobSize by remember { mutableStateOf(IntSize.Zero) }
     var pressed by remember { mutableStateOf(false) }
-    // 0 = raised, 1 = fully sunk.
     val press by animateFloatAsState(
         targetValue = if (pressed) 1f else 0f,
         animationSpec = tween(durationMillis = 120),
@@ -199,8 +188,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
         val radius = hypot((x - centerX).toDouble(), (y - centerY).toDouble())
         val current = angleAt(x, y)
 
-        // Close to the centre the angle is mostly noise: move the reference
-        // point without emitting rotation, as a real dial would.
         if (radius < min(knobSize.width, knobSize.height) * 0.22) {
             lastAngle = current
             return
@@ -271,8 +258,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
             val discRadius = outerRadius - 1.dp.toPx()
             val buttonRadius = outerRadius * 0.53f
 
-            // Neumorphic dual shadow: the same disc blurred and offset in
-            // opposite directions, with the alpha edge centred on the disc rim.
             val shadowOffset = 5.dp.toPx()
             val shadowBlur = 8.dp.toPx()
             val shadowRadius = discRadius + shadowBlur
@@ -303,7 +288,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
                 Color.White.copy(alpha = soft.knobShadowLight),
             )
 
-            // Raised soft face, lit from the upper left.
             drawCircle(
                 brush = Brush.linearGradient(
                     colors = listOf(soft.knobFaceTop, soft.knobFaceMid, soft.knobFaceBottom),
@@ -314,8 +298,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
                 center = c,
             )
 
-            // Ticks on the rotating ring. There is no index mark: the radial
-            // protocol only carries relative rotation.
             rotate(angleDegrees, pivot = c) {
                 val tickCount = 12
                 val tickOuter = discRadius - 9.dp.toPx()
@@ -341,8 +323,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
                 }
             }
 
-            // Inner button, raised by its own shadow pair and sunken when held.
-            // Separation comes only from the soft shadows, never an outline.
             val buttonShadowOffset = 3.dp.toPx()
             val buttonShadowBlur = 5.dp.toPx()
             val shadowDirection = Offset(buttonShadowOffset, buttonShadowOffset)
@@ -366,8 +346,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
                 )
             }
 
-            // The raised shadow fades out as the button sinks instead of
-            // disappearing in one frame.
             if (press < 1f) {
                 val raised = 1f - press
                 buttonShadow(
@@ -394,9 +372,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
             )
 
             if (press > 0f) {
-                // Sunken state: a soft crescent hugging the inner wall. Pushing
-                // the gradient centre to the opposite side keeps only a narrow
-                // band shaded; the drawn circle clips it to the button.
                 val insetRadius = buttonRadius + shadowDistance
                 val insetStart = (1f - buttonShadowBlur / insetRadius).coerceIn(0f, 0.9f)
 
@@ -420,8 +395,6 @@ private fun RadialKnob(controller: UtochpadController, modifier: Modifier = Modi
                     )
                 }
 
-                // Light from the upper left: the upper-left wall falls into
-                // shadow, the lower-right wall catches the light.
                 insetShadow(
                     shadowDirection,
                     Color.Black,
@@ -445,14 +418,8 @@ private const val LiftHoldMillis = 32L
 private class PadContact(val id: Int, var x: Int, var y: Int, var tip: Boolean)
 
 private class PadState {
-    // Keyed by the Compose pointer id; the value keeps its own PTP contact id.
     private val byPointer = LinkedHashMap<Long, PadContact>()
 
-    /**
-     * Records the current position of a finger and returns true when the report
-     * would change. A new finger first drops contacts still hovering from a
-     * previous lift so they cannot take a slot from a real finger.
-     */
     fun update(pointerId: Long, x: Int, y: Int): Boolean {
         val existing = byPointer[pointerId]
         if (existing != null && existing.tip) {
@@ -470,10 +437,6 @@ private class PadState {
         return true
     }
 
-    /**
-     * Marks the contact as lifted but keeps it in the report for a few frames,
-     * which is what a real touchpad reports when a finger leaves the surface.
-     */
     fun release(pointerId: Long): PadContact? {
         val contact = byPointer[pointerId] ?: return null
         if (!contact.tip) return null
@@ -481,24 +444,17 @@ private class PadState {
         return contact
     }
 
-    /**
-     * Removes a contact after the Tip=0 report was visible. The identity check
-     * makes a late removal harmless if the pointer id already started a new
-     * contact.
-     */
     fun drop(pointerId: Long, contact: PadContact): Boolean {
         if (byPointer[pointerId] !== contact) return false
         byPointer.remove(pointerId)
         return true
     }
 
-    /** True while a lifted contact is still in the report (Tip=0 hold). */
     fun hasLiftedContact(): Boolean = byPointer.values.any { !it.tip }
 
     fun snapshot(): List<Contact> =
         byPointer.values
             .sortedBy { it.id }
-            // A lifted contact keeps Confidence=1: it is still in range.
             .map { Contact(it.id, it.x, it.y, tip = it.tip, confidence = true) }
 }
 

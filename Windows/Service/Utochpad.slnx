@@ -8,5 +8,6 @@
     <Platform Solution="*|x64" Project="x64" />
   </Project>
   <Project Path="Lithnet.CredentialProvider/src/Lithnet.CredentialProvider/Lithnet.CredentialProvider.csproj" />
+  <Project Path="..\Shared\Utochpad.Contracts\Utochpad.Contracts.csproj" />
   <Project Path="Utochpad.Service/Utochpad.Service.csproj" />
 </Solution>

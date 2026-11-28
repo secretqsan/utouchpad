@@ -1,9 +1,10 @@
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using QRCoder;
-using Utochpad.Panel.Controls;
+using Utochpad.Contracts;
 using Utochpad.Panel.Services;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Streams;
@@ -15,10 +16,11 @@ public sealed partial class PairingPage : Page
     private readonly DispatcherQueueTimer _expiryTimer;
     private bool _pairing;
     private bool _busy;
+    private bool _wasPaired;
     private string _manualCode = "";
     private int _pairVersionAtStart;
-    private int _pairingEpochAtStart;
     private DateTimeOffset _expiresAt;
+    private DateTimeOffset _autoStartCooldownUntil;
 
     public PairingPage()
     {
@@ -32,35 +34,52 @@ public sealed partial class PairingPage : Page
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         App.Service.Updated += OnServiceUpdated;
-        UpdateStatus(App.Service.Status);
+        if (_pairing)
+            _expiryTimer.Start();
+        var status = App.Service.Status;
+        UpdateStatus(status);
+        MaybeAutoStartPairing(status);
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e) =>
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
         App.Service.Updated -= OnServiceUpdated;
+        _expiryTimer.Stop();
+    }
 
     private void OnServiceUpdated(object? sender, EventArgs e)
     {
         DispatcherQueue.TryEnqueue(() =>
         {
             var status = App.Service.Status;
-            UpdateStatus(status);
 
-            if (!_pairing)
-                return;
-            if (status is null)
+            if (_pairing)
             {
-                ResetPairing();
+                if (status is null)
+                {
+                    ResetPairing();
+                }
+                else if (status.PairVersion != _pairVersionAtStart)
+                {
+                    ResetPairing();
+                    ShowNotice("配对成功。", InfoBarSeverity.Success);
+                }
             }
-            else if (App.Service.PairingEpoch != _pairingEpochAtStart)
-            {
-                ResetPairing();
-            }
-            else if (status.PairVersion != _pairVersionAtStart)
-            {
-                ResetPairing();
-                ShowNotice("配对成功。", InfoBarSeverity.Success);
-            }
+
+            UpdateStatus(status);
+            MaybeAutoStartPairing(status);
         });
+    }
+
+    private void MaybeAutoStartPairing(UiStatus? status)
+    {
+        if (_busy || _pairing)
+            return;
+        if (status is null || status.Paired)
+            return;
+        if (DateTimeOffset.UtcNow < _autoStartCooldownUntil)
+            return;
+        _ = StartPairingAsync();
     }
 
     private async void OnPairButtonClick(object sender, RoutedEventArgs e)
@@ -68,38 +87,24 @@ public sealed partial class PairingPage : Page
         if (_busy)
             return;
 
-        if (_pairing)
-        {
-            _busy = true;
-            UpdateStatus(App.Service.Status);
-            try
-            {
-                await App.Service.CancelPairingAsync();
-            }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or System.Text.Json.JsonException)
-            {
-                ShowNotice(ex.Message, InfoBarSeverity.Error);
-            }
-            finally
-            {
-                _busy = false;
-                ResetPairing();
-                UpdateStatus(App.Service.Status);
-            }
+        NoticeBar.IsOpen = false;
+        await StartPairingAsync();
+    }
+
+    private async Task StartPairingAsync()
+    {
+        if (_busy)
             return;
-        }
 
         _busy = true;
         UpdateStatus(App.Service.Status);
-        NoticeBar.IsOpen = false;
-
         try
         {
             var info = await App.Service.BeginPairingAsync();
             _manualCode = info.ManualCode;
             _pairVersionAtStart = info.PairVersion;
-            _pairingEpochAtStart = App.Service.PairingEpoch;
             _expiresAt = info.ExpiresAt;
+            _wasPaired = App.Service.Status?.Paired == true;
             ManualCodeBox.Text = _manualCode;
 
             using var generator = new QRCodeGenerator();
@@ -108,14 +113,14 @@ public sealed partial class PairingPage : Page
             await SetQrImageAsync(png);
 
             _pairing = true;
-            HintText.Text = "用手机 Utochpad App 扫描二维码。";
             UpdatePairingVisibility();
             _expiryTimer.Start();
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or System.Text.Json.JsonException)
+        catch (Exception ex)
         {
             ResetPairing();
             ShowNotice(ex.Message, InfoBarSeverity.Error);
+            _autoStartCooldownUntil = DateTimeOffset.UtcNow.AddSeconds(10);
         }
         finally
         {
@@ -136,8 +141,7 @@ public sealed partial class PairingPage : Page
             Clipboard.SetContent(data);
             ShowNotice("已复制配对码。", InfoBarSeverity.Success);
         }
-        catch (Exception ex) when (
-            ex is InvalidOperationException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+        catch (Exception ex)
         {
             ShowNotice($"复制失败，请手动选择文本复制：{ex.Message}", InfoBarSeverity.Error);
         }
@@ -164,50 +168,57 @@ public sealed partial class PairingPage : Page
             return;
         if (DateTimeOffset.UtcNow >= _expiresAt)
         {
-            ResetPairing();
-            HintText.Text = "二维码已过期，请重新配对。";
+            if (_wasPaired)
+            {
+                ResetPairing();
+                ShowNotice("二维码已过期，请重新配对。", InfoBarSeverity.Warning);
+            }
+            else
+            {
+                _ = StartPairingAsync();
+            }
             return;
         }
 
         ExpiryText.Text = $"有效期至 {_expiresAt.ToLocalTime():HH:mm:ss}";
     }
 
-    private void UpdateStatus(UiPipeClient.UiStatus? status)
+    private void UpdateStatus(UiStatus? status)
     {
-        PairStatus.SetStatus(
-            _pairing
-                ? "等待扫码"
-                : status is null
-                    ? "检查中"
-                    : status.Paired ? "已配对" : "未配对",
-            _pairing
-                ? StatusTone.Caution
-                : status is null
-                    ? StatusTone.Neutral
-                    : status.Paired ? StatusTone.Positive : StatusTone.Neutral);
-        ConnectionStatus.SetStatus(
-            status is null
-                ? "检查中"
-                : status.PhoneConnected ? "手机已连接" : "手机未连接",
-            status is null
-                ? StatusTone.Neutral
-                : status.PhoneConnected ? StatusTone.Positive : StatusTone.Neutral);
-        PairButton.Content = _busy
-            ? "请稍候…"
-            : _pairing
-                ? "取消配对"
-                : status?.Paired == true ? "重新配对" : "开始配对";
-        PairButton.IsEnabled = !_busy && (_pairing || status is not null);
+        if (status is null)
+        {
+            DeviceNameText.Text = "Utochpad 服务";
+            ConnectionText.Text = "未连接";
+            ConnectionText.Foreground = ResourceBrush("TextFillColorSecondaryBrush");
+            PhoneHintText.Text = "无法连接后台服务，请确认 Utochpad 服务正在运行。";
+            PhonePairButton.Visibility = Visibility.Collapsed;
+        }
+        else if (status.Paired)
+        {
+            DeviceNameText.Text = string.IsNullOrEmpty(status.DeviceName) ? "已配对手机" : status.DeviceName;
+            ConnectionText.Text = status.PhoneConnected ? "已连接" : "未连接";
+            ConnectionText.Foreground = ResourceBrush(
+                status.PhoneConnected ? "SystemFillColorSuccessBrush" : "TextFillColorSecondaryBrush");
+            PhoneHintText.Text = status.PhoneConnected
+                ? "手机已就绪，可用作触控板、Radial 与指纹解锁。"
+                : "在手机上打开 Utochpad App 以连接。";
+            PhonePairButton.Visibility = Visibility.Visible;
+        }
+
+        UpdatePairingVisibility();
     }
 
     private void UpdatePairingVisibility()
     {
-        QrImage.Visibility = _pairing ? Visibility.Visible : Visibility.Collapsed;
-        QrPlaceholder.Visibility = _pairing ? Visibility.Collapsed : Visibility.Visible;
-        ExpiryText.Visibility = _pairing ? Visibility.Visible : Visibility.Collapsed;
-        ManualCodeHint.Visibility = _pairing ? Visibility.Visible : Visibility.Collapsed;
-        ManualCodeBox.Visibility = _pairing ? Visibility.Visible : Visibility.Collapsed;
-        CopyCodeButton.Visibility = _pairing ? Visibility.Visible : Visibility.Collapsed;
+        var showQr = _pairing || _busy || App.Service.Status is { Paired: false };
+        PhonePanel.Visibility = showQr ? Visibility.Collapsed : Visibility.Visible;
+        PairingPanel.Visibility = showQr ? Visibility.Visible : Visibility.Collapsed;
+
+        var loading = showQr && !_pairing;
+        QrProgress.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+        QrProgress.IsActive = loading;
+
+        ManualPanel.Visibility = _pairing ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ResetPairing()
@@ -218,9 +229,11 @@ public sealed partial class PairingPage : Page
         QrImage.Source = null;
         ManualCodeBox.Text = "";
         ExpiryText.Text = "";
-        UpdatePairingVisibility();
         UpdateStatus(App.Service.Status);
     }
+
+    private static Brush ResourceBrush(string key) =>
+        (Brush)Application.Current.Resources[key];
 
     private void ShowNotice(string message, InfoBarSeverity severity)
     {
